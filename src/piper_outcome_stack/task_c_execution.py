@@ -7,7 +7,36 @@ import json
 import math
 from pathlib import Path
 
-from .task_c import ACT_EXECUTION_RECIPE, EXECUTION_RECIPE, select_task, text_field
+from .task_c import ACT_EXECUTION_RECIPE, EXECUTION_RECIPE, POSITION, select_task, text_field
+
+
+def trial_start(config, mode):
+    """Take the physical setup from the model's allowed starts, before connecting to devices."""
+    starts = (config.get("policy") or {}).get("start_ids", [POSITION])
+    if (
+        not isinstance(starts, list)
+        or not starts
+        or not all(isinstance(s, str) for s in starts)
+        or len(set(starts)) != len(starts)
+    ):
+        raise ValueError("C policy start_ids must list distinct trial starts")
+    options = {}
+    for position in starts:
+        selected = select_task(config, position=position)
+        options[str(int(position.removeprefix("start-")))] = selected
+    if mode == "check" or len(options) == 1:
+        return starts, next(iter(options.values()))
+    print("本轮 T 块起点", flush=True)
+    for key, selected in options.items():
+        print(
+            f"{key}  {selected['position']}  {selected['context']['start_reference']}", flush=True
+        )
+    choice = input(f"摆好 T 块后选 {' / '.join(options)}，q 退出：").strip()
+    if choice == "q":
+        return starts, None
+    if choice not in options:
+        raise ValueError(f"请选择已列出的起点 {' / '.join(options)}")
+    return starts, options[choice]
 
 
 def prepare_policy(config, selected, directory):
@@ -52,7 +81,9 @@ def prepare_policy(config, selected, directory):
         raise ValueError(f"unknown C policy family: {family}")
     checkpoint = asset(policy.get("checkpoint"), "policy.checkpoint")
     reference = asset((policy.get("reference_inputs") or {}).get(key), f"reference_inputs.{key}")
-    recorded = read_reference(reference, selected["task"], family)
+    recorded = read_reference(
+        reference, selected["task"], family, start_ids=policy.get("start_ids")
+    )
     print(f"正在加载 Push-T {family} FP32 模型并核对录制参考。", flush=True)
     if family == "act":
         from piper_policy.policy_execution import ACTChunkPredictor
@@ -77,6 +108,9 @@ def prepare_policy(config, selected, directory):
         executor = AsyncSmolVLAExecutor(predictor, request_stride=25, joint_lowpass=False)
         checks = verify_rtc_reference(executor, recorded, safety)
         scope = "FP32 first chunks, locally rebuilt RTC prefixes and projected targets on recorded inputs"
+    if "start_ids" in recorded:
+        for row, start in zip(checks, recorded["start_ids"].tolist(), strict=True):
+            row["start_id"] = start
     torch.manual_seed(42)
     evidence = dict(
         checkpoint=str(checkpoint),
@@ -219,7 +253,6 @@ def execute(config_path, mode, output):
         try:
             runtime.enter_context(fp32_runtime())
             config = json.loads(config_path.read_text())
-            selected = select_task(config)
             policy = config.get("policy") or {}
             family = policy.get("type", "smolvla")
             report.update(
@@ -229,22 +262,29 @@ def execute(config_path, mode, output):
                     **(ACT_EXECUTION_RECIPE if family == "act" else EXECUTION_RECIPE),
                     "seed": 42,
                 },
-                task=selected["task"],
-                task_context=selected["context"],
-                position=selected["position"],
-                max_run_s=selected["duration_s"],
                 config=config,
             )
-            robot_cfg, teleop_cfg, safety, gripper, predictor, evidence = prepare_policy(
-                config, selected, config_path.resolve().parent
-            )
-            report.update(evidence)
-            if mode == "check":
-                report.update(status="software_check_completed")
+            starts, selected = trial_start(config, mode)
+            report["available_start_ids"] = starts
+            if selected is None:
+                report.update(status="cancelled_before_connection", policy_actions_sent=0)
             else:
-                run_segment(
-                    robot_cfg, teleop_cfg, safety, gripper, predictor, selected, report, output
+                report.update(
+                    task=selected["task"],
+                    task_context=selected["context"],
+                    position=selected["position"],
+                    max_run_s=selected["duration_s"],
                 )
+                robot_cfg, teleop_cfg, safety, gripper, predictor, evidence = prepare_policy(
+                    config, selected, config_path.resolve().parent
+                )
+                report.update(evidence)
+                if mode == "check":
+                    report.update(status="software_check_completed")
+                else:
+                    run_segment(
+                        robot_cfg, teleop_cfg, safety, gripper, predictor, selected, report, output
+                    )
         except (Exception, KeyboardInterrupt) as exc:
             report.update(status="failed", error=f"{type(exc).__name__}: {exc}")
             raise

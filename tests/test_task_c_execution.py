@@ -46,6 +46,49 @@ def test_check_never_constructs_devices_or_runs(c_config, tmp_path, monkeypatch)
     assert "task_outcome" not in result
 
 
+@pytest.mark.parametrize("key,position", [("1", "start-01"), ("3", "start-03"), ("q", None)])
+def test_two_start_candidate_records_operator_selection_before_motion(
+    c_config, tmp_path, monkeypatch, key, position
+):
+    c_config["policy"].update(variant="act", type="act", start_ids=["start-01", "start-03"])
+    prepare_stub(monkeypatch)
+    monkeypatch.setattr("builtins.input", lambda prompt: key)
+    seen = []
+
+    def run(*args):
+        selected, report, _ = args[-3:]
+        seen.append(selected["position"])
+        assert report["task_context"]["start_id"] == selected["position"]
+        assert selected["context"]["start_reference"].endswith(selected["position"] + ".png")
+        report["status"] = "synthetic"
+
+    monkeypatch.setattr(execution, "run_segment", run)
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(c_config))
+    result = execution.execute(path, "run", tmp_path / "trial.json")
+    assert result["available_start_ids"] == ["start-01", "start-03"]
+    assert seen == ([position] if position else [])
+    if position:
+        assert result["position"] == position
+    else:
+        assert result["status"] == "cancelled_before_connection" and not result["hardware_io"]
+
+
+def test_trial_menu_refuses_untrained_start_and_offline_check_needs_no_input(
+    c_config, tmp_path, monkeypatch
+):
+    c_config["policy"]["start_ids"] = ["start-01", "start-03"]
+    monkeypatch.setattr("builtins.input", lambda prompt: "2")
+    with pytest.raises(ValueError, match="请选择"):
+        execution.trial_start(c_config, "run")
+    monkeypatch.setattr(
+        "builtins.input",
+        lambda _: pytest.fail("offline check cannot prompt for a physical placement"),
+    )
+    starts, selected = execution.trial_start(c_config, "check")
+    assert starts == ["start-01", "start-03"] and selected["position"] == starts[0]
+
+
 @pytest.mark.parametrize(
     "failure",
     [None, "cancel_A", "unconfirmed_A", "pose", "motion", "robot_cleanup", "teleop_cleanup"],
@@ -317,7 +360,17 @@ def test_act_reference_checks_absolute_ensemble_and_rejects_family_mix(tmp_path,
     )
     with pytest.raises(ValueError, match="family"):
         ref.read_reference(path, task, "smolvla")
+    with pytest.raises(ValueError, match="reference start IDs"):
+        ref.read_reference(path, task, "act", start_ids=["start-01", "start-03"])
     reference = ref.read_reference(path, task, "act")
+    with np.load(path) as old:
+        attrs = {k: old[k] for k in old.files}
+    np.savez(path, **attrs, start_ids=np.array(["start-03"]))
+    assert ref.read_reference(path, task, "act", start_ids=["start-03"])["start_ids"].tolist() == [
+        "start-03"
+    ]
+    with pytest.raises(ValueError, match="reference start IDs"):
+        ref.read_reference(path, task, "act", start_ids=["start-01", "start-03"])
     model = NS(config=NS(chunk_size=50), reset=lambda: None)
     policy = ACTChunkPredictor(model, None, None)
     policy.configure_action_steps(1)

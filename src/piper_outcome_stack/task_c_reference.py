@@ -26,7 +26,7 @@ def fp32_runtime():
         torch.set_num_threads(previous_threads)
 
 
-def read_reference(path, task, policy_type="smolvla"):
+def read_reference(path, task, policy_type="smolvla", *, start_ids=None):
     with np.load(path, allow_pickle=False) as source:
         tasks = source["tasks"]
         if tasks.ndim != 1 or set(tasks.tolist()) != {task}:
@@ -45,6 +45,14 @@ def read_reference(path, task, policy_type="smolvla"):
             keys.extend(
                 ["seeds", "rtc_seeds", "expected_rtc_chunks", "expected_rtc_execution_chunks"]
             )
+        if start_ids is not None:
+            if (
+                "start_ids" not in source
+                or source["start_ids"].shape != tasks.shape
+                or set(source["start_ids"].tolist()) != set(start_ids)
+            ):
+                raise ValueError("C reference start IDs differ from the model's trial starts")
+            keys.append("start_ids")
         reference = {key: source[key] for key in keys}
     n = len(tasks)
     images, states = reference["images"], reference["states"]

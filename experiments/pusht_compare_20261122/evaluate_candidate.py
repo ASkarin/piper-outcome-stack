@@ -33,6 +33,8 @@ def prepare(spec, variant, recorded_inputs, output):
 
     with np.load(recorded_inputs) as recorded:
         ref = {k: recorded[k] for k in ("images", "states", "tasks", "seeds", "rtc_seeds")}
+        if "start_ids" in recorded:
+            ref["start_ids"] = recorded["start_ids"]
     tasks = set(ref["tasks"].tolist())
     if len(tasks) != 1:
         raise ValueError("C reference inputs require one fixed instruction")
