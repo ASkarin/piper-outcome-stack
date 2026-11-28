@@ -296,6 +296,22 @@ def capture_features(cfg, robot, teleop_action_processor, observation_processor)
     return features
 
 
+def _validate_recording_context(context, scene, split):
+    if (
+        not isinstance(context, dict)
+        or not context
+        or any(not isinstance(v, str) or not v.strip() for v in context.values())
+    ):
+        raise ValueError("recording_context requires non-empty text values")
+    if not {"start_condition", "success_description"} <= context.keys():
+        raise ValueError("recording_context requires start_condition and success_description")
+    if context.get("task_family") == "C":
+        if scene is None or context.get("scene_id") != scene.scene_id:
+            raise ValueError("C recording context differs from the actual scene")
+        if split not in ("train", "development"):
+            raise ValueError("C recording requires an explicit data split")
+
+
 def record_with_telemetry(cfg, *, teleop_action_processor):
     from lerobot.scripts import lerobot_record as official
     from lerobot.processor import make_default_processors
@@ -311,20 +327,25 @@ def record_with_telemetry(cfg, *, teleop_action_processor):
     split = getattr(cfg, "recording_split", None)
     layout_description = getattr(cfg, "recording_layout_description", None)
     context = getattr(cfg, "recording_context", None)
-    if context is not None and (
-        not isinstance(context, dict)
-        or not context
-        or any(not isinstance(v, str) or not v.strip() for v in context.values())
-    ):
-        raise ValueError("recording_context requires non-empty text values")
-    if context and not {"start_condition", "success_description"} <= context.keys():
-        raise ValueError("recording_context requires start_condition and success_description")
-    if context and context.get("task_family") == "C":
-        scene = getattr(cfg.robot, "scene", None)
-        if scene is None or context.get("scene_id") != scene.scene_id:
-            raise ValueError("C recording context differs from the actual scene")
-        if split not in ("train", "development"):
-            raise ValueError("C recording requires an explicit data split")
+    task_contexts = getattr(cfg, "recording_task_contexts", None)
+    scene = getattr(cfg.robot, "scene", None)
+    if context is not None:
+        _validate_recording_context(context, scene, split)
+    if task_contexts is not None:
+        if (
+            not tasks
+            or not task_contexts
+            or tasks.keys() != task_contexts.keys()
+            or context is not None
+            or position is not None
+        ):
+            raise ValueError(
+                "per-episode start choices require matching menu keys and no fixed start"
+            )
+        for key, choice in task_contexts.items():
+            _validate_recording_context(choice, scene, split)
+            if choice.get("start_id") != f"start-{key.zfill(2)}":
+                raise ValueError("menu number differs from recording start_id")
     if target_precision is not None:
         if target_precision not in ("normal", "fine"):
             raise ValueError("recording_target_precision must be normal or fine")
@@ -337,8 +358,7 @@ def record_with_telemetry(cfg, *, teleop_action_processor):
     if tasks is not None:
         if (
             not tasks
-            or not position
-            or not isinstance(position, str)
+            or (task_contexts is None and (not isinstance(position, str) or not position))
             or any(
                 not isinstance(k, str)
                 or not k.isdecimal()
@@ -382,6 +402,7 @@ def record_with_telemetry(cfg, *, teleop_action_processor):
                 task_goal=task_goal,
                 **({"target_precision": target_precision} if target_precision is not None else {}),
                 **({"context": context} if context else {}),
+                **({"task_contexts": task_contexts} if task_contexts else {}),
             ),
             scene=asdict(cfg.robot.scene) if cfg.robot.scene else None,
             timing=asdict(cfg.robot.capture_timing) if cfg.robot.capture_timing else None,
@@ -458,6 +479,7 @@ def record_with_telemetry(cfg, *, teleop_action_processor):
             split=split,
             task_goal=task_goal,
             context=context,
+            task_contexts=task_contexts,
             target_precision=target_precision,
         )
         success = True

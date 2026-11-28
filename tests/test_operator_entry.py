@@ -185,22 +185,14 @@ def test_smolvla_routes_frozen_recipe_and_verify_only_does_not_load_models(tmp_p
 
 
 @pytest.mark.parametrize(
-    ("extra", "start", "split", "goal_count"),
-    [
-        ([], "03", "train", 50),
-        (["--split", "development"], "03", "development", 6),
-        (["--start", "01"], "01", "train", 20),
-        (["--start", "02"], "02", "train", 20),
-        (["--start", "01", "--split", "development"], "01", "development", 4),
-        (["--split", "development", "--start", "02"], "02", "development", 4),
-    ],
+    ("extra", "split", "goal_count"),
+    [([], "train", 50), (["--split", "development"], "development", 6)],
 )
-def test_pusht_record_shortcut(tmp_path, monkeypatch, extra, start, split, goal_count):
+def test_pusht_record_shortcut(tmp_path, monkeypatch, extra, split, goal_count):
     p = profile(tmp_path)
     reference, goal = tmp_path / "start-03.png", tmp_path / "target-G.png"
-    reference.touch()
-    selected_reference = tmp_path / f"start-{start}.png"
-    selected_reference.touch()
+    for number in ("01", "02", "03"):
+        (tmp_path / f"start-{number}.png").touch()
     goal.touch()
     cfg = {
         "robot": {
@@ -233,21 +225,24 @@ def test_pusht_record_shortcut(tmp_path, monkeypatch, extra, start, split, goal_
     assert (
         f"/task-c/{split}/" in saved["raw_root"] and f"/task-c/{split}/" in saved["dataset"]["root"]
     )
-    assert saved["recording_split"] == split and saved["recording_position"] == f"start-{start}"
-    assert saved["recording_tasks"] == {str(int(start)): saved["dataset"]["single_task"]}
-    assert saved["recording_context"]["start_id"] == saved["recording_position"]
-    assert saved["recording_context"]["start_reference"] == str(selected_reference)
-    assert saved["recording_context"]["goal_reference"] == str(goal)
+    assert saved["recording_split"] == split and saved["recording_position"] is None
+    assert saved["recording_context"] is None
+    assert saved["recording_tasks"] == dict.fromkeys(
+        ("1", "2", "3"), saved["dataset"]["single_task"]
+    )
+    for key, context in saved["recording_task_contexts"].items():
+        assert context["start_id"] == f"start-0{key}"
+        assert context["start_reference"] == str(tmp_path / f"start-0{key}.png")
+        assert context["goal_reference"] == str(goal)
     assert saved["recording_target_precision"] == "fine"
     assert saved["dataset"]["num_episodes"] == goal_count
     assert saved["robot"]["cameras"]["d435"] == {"use_rgb": True, "use_depth": False}
     assert not saved["export_depth"]
 
 
-@pytest.mark.parametrize("mode", ["a", "b"])
-def test_record_start_is_specific_to_push_t(mode, tmp_path):
-    with pytest.raises(ValueError, match="--start"):
-        op.execute(NS(command="record", mode=mode, start="01"), profile(tmp_path))
+def test_start_is_selected_in_the_preparation_menu():
+    with pytest.raises(SystemExit):
+        op.main(["record", "c", "--start", "01"])
 
 
 def test_c_check_uses_active_config_without_privileges(tmp_path, monkeypatch):

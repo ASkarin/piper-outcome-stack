@@ -8,11 +8,8 @@ from pathlib import Path
 
 SKILL = "push_to_G"
 POSITION = "start-03"
-STARTS = {
-    "start-01": {"label": "第一种", "train": 20, "development": 4},
-    "start-02": {"label": "第二种", "train": 20, "development": 4},
-    POSITION: {"label": "第三种", "train": 50, "development": 6},
-}
+STARTS = {"start-01": "第一种", "start-02": "第二种", POSITION: "第三种"}
+SESSION_GOALS = {"train": 50, "development": 6}
 INSTRUCTION = "在桌面推动 T 块，使位置和朝向与目标 G 对齐，再退出观察区。"
 
 # Stage C uses the closeout RTC settings and the validated full-precision inference path.
@@ -55,7 +52,7 @@ def select_task(config, *, position=POSITION):
         "skill_id": SKILL,
         "start_id": position,
         "scene_id": text_field(scene.get("scene_id"), "robot.scene.scene_id"),
-        "start_condition": f"按{STARTS[position]['label']}参考图摆放 T 块，保留自然复位误差。",
+        "start_condition": f"按{STARTS[position]}参考图摆放 T 块，保留自然复位误差。",
         "success_description": "推动 T 块对齐 G 的三个角标，撤开夹爪后 T 块保持对齐。",
     }
     if meta.get("position_id") != POSITION:
@@ -73,11 +70,13 @@ def select_task(config, *, position=POSITION):
     return dict(task=INSTRUCTION, context=context, duration_s=duration, position=position)
 
 
-def configure_recording(config, split, start="03"):
-    if split not in ("train", "development"):
+def configure_recording(config, split):
+    if split not in SESSION_GOALS:
         raise ValueError("C recording requires train or development")
-    position = f"start-{start}"
-    selected = select_task(config, position=position)
+    choices = {
+        str(int(position.removeprefix("start-"))): select_task(config, position=position)["context"]
+        for position in STARTS
+    }
     cfg = deepcopy(config)
     cfg.pop("task_c")
     cfg.pop("policy", None)
@@ -85,20 +84,47 @@ def configure_recording(config, split, start="03"):
     if dataset.get("fps") != 50:
         raise ValueError("C recording requires the 50Hz dataset contract")
     dataset.update(
-        single_task=selected["task"],
-        episode_time_s=selected["duration_s"],
-        num_episodes=STARTS[position][split],
+        single_task=INSTRUCTION,
+        episode_time_s=config["task_c"]["duration_s"],
+        num_episodes=SESSION_GOALS[split],
     )
     cfg.update(
-        recording_tasks={str(int(start)): selected["task"]},
-        recording_position=position,
+        recording_tasks=dict.fromkeys(choices, INSTRUCTION),
+        recording_position=None,
         recording_split=split,
         recording_task_goal=None,
         recording_target_precision="fine",
-        recording_context=selected["context"],
-        recording_layout_description=f"{STARTS[position]['label']}起点，终点为桌面三个角标 G。",
+        recording_context=None,
+        recording_task_contexts=choices,
+        recording_layout_description="按对应参考图摆放 T 块，终点为桌面三个角标 G。",
     )
     return cfg
+
+
+def _fixed_capture_context(config, root):
+    """Match a fixed-start capture to its published, operator-confirmed Dataset labels."""
+    context = config.get("recording_context")
+    if context and config.get("recording_position", context.get("start_id")) != context.get(
+        "start_id"
+    ):
+        raise ValueError("manifest requires consistent C skill and start metadata")
+    path = root / "operator-start-correction.json"
+    if path.is_file():
+        correction = json.loads(path.read_text())
+        if (
+            not context
+            or config.get("recording_task_contexts") is not None
+            or correction["source_capture"] != config["raw_root"]
+            or correction["intended_split"] != config["recording_split"]
+            or correction["recorded_context"] != context
+        ):
+            raise ValueError("C start correction does not match its original capture")
+        updated = correction["effective_start"]
+        context = {
+            **context,
+            **{k: updated[k] for k in ("start_id", "start_reference", "start_condition")},
+        }
+    return context
 
 
 def capture_manifest(sessions):
@@ -121,27 +147,40 @@ def capture_manifest(sessions):
         split = config["recording_split"]
         if split not in sources:
             raise ValueError("C capture manifest supports train/development sessions")
-        context = config.get("recording_context") or {}
-        position = context.get("start_id")
-        if (
-            context.get("task_family") != "C"
-            or context.get("skill_id") != SKILL
-            or position not in STARTS
-            or config.get("recording_position", position) != position
-        ):
-            raise ValueError("manifest requires consistent C skill and start metadata")
+        menu_contexts = config.get("recording_task_contexts")
+        fixed_context = _fixed_capture_context(config, root)
+        positions = set()
         segments, excluded = [], []
         required_precision = config.get("recording_target_precision")
         for index in range(dataset.num_episodes):
             outcome = outcomes.get(index)
             if outcome is None:
                 raise ValueError(f"C episode {index} is missing its outcome label")
-            if outcome.get("task_context") != context:
+            context = outcome.get("task_context") or {}
+            position = context.get("start_id")
+            if (
+                context.get("task_family") != "C"
+                or context.get("skill_id") != SKILL
+                or position not in STARTS
+            ):
+                raise ValueError("manifest requires consistent C skill and start metadata")
+            if menu_contexts is None:
+                expected_context = fixed_context
+            else:
+                key = outcome.get("task_id")
+                expected_context = menu_contexts.get(key)
+                if (
+                    key != str(int(position.removeprefix("start-")))
+                    or outcome.get("position_id") != position
+                ):
+                    raise ValueError("C episode menu choice differs from its start")
+            if context != expected_context:
                 raise ValueError("C episode context differs from its capture configuration")
             if outcome.get("position_id", position) != position:
                 raise ValueError("C episode position differs from its capture configuration")
             if outcome["intended_split"] != split:
                 raise ValueError("C episode split differs from its capture configuration")
+            positions.add(position)
             source_session = outcome.get("source_session", outcome["session"])
             for groups, key in (
                 (session_splits, source_session),
@@ -151,8 +190,11 @@ def capture_manifest(sessions):
                     if key in groups and groups[key] != split:
                         raise ValueError(f"C session/chain crosses data splits: {key}")
                     groups[key] = split
+            exclusion = dict(episode=index, outcome=outcome["task_outcome"])
+            if menu_contexts is not None:
+                exclusion["start_id"] = position
             if not is_successful_demonstration(outcome):
-                excluded.append(dict(episode=index, outcome=outcome["task_outcome"]))
+                excluded.append(exclusion)
                 continue
             if required_precision is not None:
                 # Older targeted captures used one gain throughout each episode.
@@ -163,13 +205,7 @@ def capture_manifest(sessions):
                     else outcome["precision"] == required_precision
                 )
                 if not has_target:
-                    excluded.append(
-                        dict(
-                            episode=index,
-                            outcome=outcome["task_outcome"],
-                            precision=outcome["precision"],
-                        )
-                    )
+                    excluded.append(dict(exclusion, precision=outcome["precision"]))
                     continue
             task = outcome["task"]
             if dataset.meta.episodes["tasks"][index] != [task]:
@@ -191,15 +227,16 @@ def capture_manifest(sessions):
                     ),
                 )
             )
-        sources[split].append(
-            dict(
-                root=str(root),
-                repo_id=dataset.repo_id,
-                start_id=position,
-                segments=segments,
-                excluded=excluded,
-            )
+        source = dict(
+            root=str(root),
+            repo_id=dataset.repo_id,
+            start_ids=sorted(positions),
+            segments=segments,
+            excluded=excluded,
         )
+        if len(positions) == 1:
+            source["start_id"] = next(iter(positions))
+        sources[split].append(source)
     return dict(
         task_family="C", split_unit="source_session_and_chain", sources=sources, hardware_io=False
     )

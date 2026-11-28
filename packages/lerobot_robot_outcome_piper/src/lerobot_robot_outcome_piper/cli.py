@@ -34,6 +34,7 @@ class PiperRecordConfig(RecordConfig):
     # When set, count successes with eligible frames at this gain toward num_episodes.
     recording_target_precision: str | None = None
     recording_context: dict[str, str] | None = None
+    recording_task_contexts: dict[str, dict[str, str]] | None = None
 
 
 @dataclass

@@ -12,7 +12,8 @@ from piper_outcome_stack.retained_dataset import require_disjoint_sessions
 @pytest.fixture
 def c_config(tmp_path):
     start, goal = tmp_path / "start-03.png", tmp_path / "target-G.png"
-    start.touch()
+    for n in (1, 2, 3):
+        (tmp_path / f"start-{n:02d}.png").touch()
     goal.touch()
     return {
         "robot": {"scene": {"scene_id": "synthetic-c"}},
@@ -29,25 +30,28 @@ def c_config(tmp_path):
 
 
 @pytest.mark.parametrize("split", ["train", "development"])
-def test_fixed_start_and_goal_recording(c_config, split):
+def test_three_starts_and_one_shared_goal(c_config, split):
     before = json.dumps(c_config)
     cfg = task_c.configure_recording(c_config, split)
     assert json.dumps(c_config) == before
     assert "task_c" not in cfg and "policy" not in cfg
     assert cfg["dataset"]["episode_time_s"] == 2
-    assert cfg["recording_tasks"] == {"3": cfg["dataset"]["single_task"]}
-    assert cfg["recording_position"] == "start-03" and cfg["recording_split"] == split
-    assert cfg["recording_context"]["goal_reference"] == c_config["task_c"]["goal_reference"]
-    assert cfg["recording_context"]["skill_id"] == "push_to_G"
+    assert cfg["recording_tasks"] == dict.fromkeys(("1", "2", "3"), cfg["dataset"]["single_task"])
+    assert cfg["recording_position"] is None and cfg["recording_split"] == split
+    for key, context in cfg["recording_task_contexts"].items():
+        assert context["start_id"] == f"start-0{key}"
+        assert context["goal_reference"] == c_config["task_c"]["goal_reference"]
+        assert context["skill_id"] == "push_to_G"
 
 
 def test_other_start_missing_reference_or_budget_is_refused(c_config):
     with pytest.raises(ValueError, match="train or development"):
         task_c.configure_recording(c_config, None)
     with pytest.raises(ValueError, match="Unknown Push-T start"):
-        task_c.configure_recording(c_config, "train", "04")
+        task_c.select_task(c_config, position="start-04")
+    Path(c_config["task_c"]["start_reference"]).with_name("start-02.png").unlink()
     with pytest.raises(FileNotFoundError, match="start-02.png"):
-        task_c.configure_recording(c_config, "train", "02")
+        task_c.configure_recording(c_config, "train")
     c_config["task_c"]["position_id"] = "start-02"
     with pytest.raises(ValueError, match="start-03"):
         task_c.select_task(c_config)
@@ -69,6 +73,28 @@ def test_empty_template_does_not_claim_ready(tmp_path):
         execute(path, "check", output)
     report = json.loads(output.read_text())
     assert report["status"] == "failed" and not report["hardware_io"]
+
+
+def test_operator_start_correction_is_bound_to_original_session(tmp_path, c_config):
+    old = task_c.select_task(c_config)["context"]
+    new = task_c.select_task(c_config, position="start-01")["context"]
+    config = dict(
+        recording_context=old,
+        recording_position="start-03",
+        raw_root="/raw/session",
+        recording_split="train",
+    )
+    record = dict(
+        recorded_context=old,
+        source_capture=config["raw_root"],
+        intended_split="train",
+        effective_start={k: new[k] for k in ("start_id", "start_condition", "start_reference")},
+    )
+    path = tmp_path / "operator-start-correction.json"
+    path.write_text(json.dumps(record))
+    assert task_c._fixed_capture_context(config, tmp_path) == new
+    with pytest.raises(ValueError, match="original capture"):
+        task_c._fixed_capture_context({**config, "raw_root": "/raw/another"}, tmp_path)
 
 
 def test_whole_chain_cannot_cross_split_even_across_different_sessions():
