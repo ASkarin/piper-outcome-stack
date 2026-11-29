@@ -1,12 +1,12 @@
-"""Seven-dimensional numeric statistics, independent of any data provenance."""
+"""Numeric statistics for the six arm joints, optionally with gripper opening."""
 
 import numpy as np
 
 
 def numeric_stats(values):
     values = np.asarray(values, dtype=np.float64)
-    if values.ndim != 2 or values.shape[1] != 7 or not np.isfinite(values).all():
-        raise ValueError("statistics require finite seven-dimensional samples")
+    if values.ndim != 2 or values.shape[1] not in (6, 7) or not np.isfinite(values).all():
+        raise ValueError("statistics require six joints with optional gripper opening")
     return {
         "mean": values.mean(0).astype(np.float32),
         "std": values.std(0).astype(np.float32),

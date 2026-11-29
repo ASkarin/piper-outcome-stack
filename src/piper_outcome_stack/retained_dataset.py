@@ -60,13 +60,14 @@ def segmented_indices(segments, source_starts, source_ends):
 class RetainedDataset(Dataset):
     """Concatenate frozen source views; future actions stop at each episode boundary."""
 
-    def __init__(self, sources, *, chunk_size=50, repo_id="local/piper-retained"):
+    def __init__(self, sources, *, chunk_size=50, repo_id="local/piper-retained", arm_only=False):
         from lerobot.datasets.lerobot_dataset import LeRobotDataset
         import pandas as pd
 
         if chunk_size <= 0:
             raise ValueError("chunk size must be positive")
         self.chunk_size = chunk_size
+        self.arm_only = arm_only
         self.parts, self.starts, self.ends, self.lineage = [], [], [], []
         self.part_ends = []
         self.actions, self.states = [], []
@@ -131,6 +132,18 @@ class RetainedDataset(Dataset):
         self.repo_id, self.fps = repo_id, 50
         self.meta = copy(self.parts[0][0].meta)
         self.meta.info = copy(self.meta.info)
+        if arm_only:
+            self.meta.info.features = dict(self.meta.features)
+            names = [f"joint_{i}.pos" for i in range(1, 7)]
+            for key in ("observation.state", "action"):
+                feature = self.meta.features[key]
+                if list(feature["names"]) != [*names, "gripper.pos"] or tuple(feature["shape"]) != (
+                    7,
+                ):
+                    raise ValueError(f"unexpected PiPER source joint order in {key}")
+                self.meta.info.features[key] = {**feature, "shape": [6], "names": names}
+            self.states = self.states[:, :6].copy()
+            self.actions = self.actions[:, :6].copy()
         self.meta.info.total_frames = self.num_frames
         self.meta.info.total_episodes = self.num_episodes
         self.meta.repo_id = repo_id
@@ -160,6 +173,8 @@ class RetainedDataset(Dataset):
         local = index - (self.part_ends[part - 1] if part else 0)
         base, ids = self.parts[part]
         item = dict(base[int(ids[local])])
+        if self.arm_only:
+            item["observation.state"] = torch.from_numpy(self.states[index].copy())
         if "task" in item:
             item["task_index"] = torch.full_like(
                 item["task_index"], self.task_to_index[item["task"]]

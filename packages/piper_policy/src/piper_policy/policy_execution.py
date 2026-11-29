@@ -12,7 +12,7 @@ POLICY_CAMERA = "d435"
 IMAGE_FEATURE = f"observation.images.{POLICY_CAMERA}"
 
 
-def validate_action_processors(pre, post, joint_representation):
+def validate_action_processors(pre, post, joint_representation, *, action_dim=7):
     from lerobot.processor.relative_action_processor import (
         RelativeActionsProcessorStep,
         AbsoluteActionsProcessorStep,
@@ -23,7 +23,7 @@ def validate_action_processors(pre, post, joint_representation):
         raise ValueError("joint representation must be relative or absolute")
     relative = [s for s in pre.steps if isinstance(s, RelativeActionsProcessorStep)]
     absolute = [s for s in post.steps if isinstance(s, AbsoluteActionsProcessorStep)]
-    names = [f"joint_{i}.pos" for i in range(1, 7)] + ["gripper.pos"]
+    names = ([f"joint_{i}.pos" for i in range(1, 7)] + ["gripper.pos"])[:action_dim]
     if (
         len(relative) != 1
         or len(absolute) != 1
@@ -31,7 +31,7 @@ def validate_action_processors(pre, post, joint_representation):
         or not absolute[0].enabled
         or absolute[0].relative_step is not relative[0]
         or relative[0].action_names != names
-        or relative[0]._build_mask(7) != masks[joint_representation]
+        or relative[0]._build_mask(action_dim) != masks[joint_representation][:action_dim]
     ):
         raise ValueError(
             f"checkpoint processors do not match {joint_representation} joints and relative gripper"
@@ -41,7 +41,8 @@ def validate_action_processors(pre, post, joint_representation):
 class ACTChunkPredictor:
     """Single-threaded batch-one inference; never queue normalized relative actions."""
 
-    def __init__(self, model, preprocessor, postprocessor):
+    def __init__(self, model, preprocessor, postprocessor, *, action_dim=7):
+        self.action_dim = action_dim
         self.model = model
         self.preprocessor = preprocessor
         self.postprocessor = postprocessor
@@ -142,26 +143,37 @@ class ACTChunkPredictor:
         if not torch.cuda.is_available():
             raise RuntimeError("controller policy requires CUDA")
         cfg = PreTrainedConfig.from_pretrained(checkpoint)
-        if not isinstance(cfg, PositiveACTConfig) or cfg.temporal_ensemble_coeff is not None:
-            raise ValueError("requires the positive-gripper full-chunk checkpoint")
+        from lerobot.policies.act.modeling_act import ACTPolicy
+
+        axes = cfg.action_feature.shape[0]
+        if cfg.type == "act" and axes == 6:
+            policy_class = ACTPolicy
+        elif isinstance(cfg, PositiveACTConfig) and axes == 7:
+            policy_class = PositiveACTPolicy
+        else:
+            raise ValueError("unsupported PiPER ACT checkpoint")
+        if cfg.temporal_ensemble_coeff is not None or tuple(cfg.robot_state_feature.shape) != (
+            axes,
+        ):
+            raise ValueError("requires matching full-chunk ACT features")
         cfg.device = "cuda"
         cfg.pretrained_backbone_weights = None  # All saved weights are loaded strictly below.
-        model = PositiveACTPolicy.from_pretrained(checkpoint, config=cfg, strict=True).eval()
+        model = policy_class.from_pretrained(checkpoint, config=cfg, strict=True).eval()
         pre, post = make_pre_post_processors(
             cfg,
             pretrained_path=str(checkpoint),
             preprocessor_overrides={"device_processor": {"device": "cuda"}},
         )
-        validate_action_processors(pre, post, joint_representation)
-        return cls(model, pre, post)
+        validate_action_processors(pre, post, joint_representation, action_dim=axes)
+        return cls(model, pre, post, action_dim=axes)
 
     def predict(self, image, state):
         state = np.asarray(state, dtype=np.float32)
         shape = self.model.config.input_features[IMAGE_FEATURE].shape
         if image.dtype != np.uint8 or image.shape != (shape[1], shape[2], shape[0]):
             raise ValueError("policy requires checkpoint-shaped HWC RGB uint8 input")
-        if state.shape != (7,) or not np.isfinite(state).all():
-            raise ValueError("policy requires seven finite observed rad/m values")
+        if state.shape != (self.action_dim,) or not np.isfinite(state).all():
+            raise ValueError("invalid policy state dimension or nonfinite values")
         batch = {
             IMAGE_FEATURE: torch.from_numpy(image).permute(2, 0, 1).contiguous().float() / 255.0,
             "observation.state": torch.from_numpy(state.copy()),
@@ -171,7 +183,10 @@ class ACTChunkPredictor:
             # Consume the cached generation anchor NOW, before another preprocessor call.
             absolute = self.postprocessor(relative)
         chunk = absolute[0].detach().cpu().numpy().copy()
-        if chunk.shape != (self.model.config.chunk_size, 7) or not np.isfinite(chunk).all():
+        if (
+            chunk.shape != (self.model.config.chunk_size, self.action_dim)
+            or not np.isfinite(chunk).all()
+        ):
             raise ValueError("invalid absolute ACT action chunk")
         return chunk
 
@@ -186,8 +201,8 @@ class ACTChunkPredictor:
             raise TypeError("batch images and states must be tensors")
         if images.ndim != 4 or tuple(images.shape[1:]) != tuple(shape):
             raise ValueError("batch RGB shape does not match checkpoint")
-        if states.shape != (len(images), 7) or not len(images):
-            raise ValueError("batch states must be nonempty N by 7")
+        if states.shape != (len(images), self.action_dim) or not len(images):
+            raise ValueError("batch states must match the checkpoint dimensions")
         if not torch.isfinite(images).all() or not torch.isfinite(states).all():
             raise ValueError("batch observations must be finite")
         if not images.is_floating_point() or images.min() < 0 or images.max() > 1:
@@ -198,7 +213,7 @@ class ACTChunkPredictor:
             absolute = self.postprocessor(relative)
         result = absolute.detach().cpu().numpy().copy()
         if (
-            result.shape != (len(images), self.model.config.chunk_size, 7)
+            result.shape != (len(images), self.model.config.chunk_size, self.action_dim)
             or not np.isfinite(result).all()
         ):
             raise ValueError("invalid absolute ACT batch")

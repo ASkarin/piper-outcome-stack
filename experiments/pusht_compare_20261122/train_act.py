@@ -13,6 +13,7 @@ import numpy as np
 import torch
 from torch.utils.data import Subset
 
+from lerobot.policies.act.configuration_act import ACTConfig
 from lerobot.configs.default import DatasetConfig
 from lerobot.configs.train import TrainPipelineConfig
 from lerobot.configs.types import FeatureType, PolicyFeature
@@ -83,31 +84,40 @@ def run(spec):
     # Only the original complete, segment-local horizons contribute to these statistics.
     horizon = spec["input_contract"]["chunk_size"]
     relative = raw.actions[starts[:, None] + np.arange(horizon)] - raw.states[starts, None, :]
-    relative_stats = numeric_stats(relative.reshape(-1, 7))
+    axes = raw.actions.shape[-1]
+    relative_stats = numeric_stats(relative.reshape(-1, axes))
     del relative
     stats = deepcopy(raw.meta.stats)
     stats[IMAGE_FEATURE].update(
         {k: np.asarray(v, dtype=np.float32) for k, v in IMAGENET_STATS.items()}
     )
     opt, budget = spec["optimization"], spec["budget"]
-    pcfg = PositiveACTConfig(
+    config_type = ACTConfig if axes == 6 else PositiveACTConfig
+    gripper_args = (
+        {}
+        if axes == 6
+        else dict(
+            gripper_state_mean=float(stats["observation.state"]["mean"][6]),
+            gripper_state_std=float(stats["observation.state"]["std"][6]),
+            gripper_action_mean=float(relative_stats["mean"][6]),
+            gripper_action_std=float(relative_stats["std"][6]),
+            positive_scale_m=spec["positive_scale_m"],
+            positive_floor_m=spec["positive_floor_m"],
+        )
+    )
+    pcfg = config_type(
         device="cuda",
         push_to_hub=False,
         use_amp=False,
         chunk_size=horizon,
         n_action_steps=horizon,
         input_features=select_policy_inputs(raw.meta.features, [IMAGE_FEATURE]),
-        output_features={"action": PolicyFeature(type=FeatureType.ACTION, shape=(7,))},
+        output_features={"action": PolicyFeature(type=FeatureType.ACTION, shape=(axes,))},
         vision_backbone="resnet18",
         pretrained_backbone_weights=spec["initialization"]["backbone_weights"],
         optimizer_lr=opt["learning_rate"],
         optimizer_lr_backbone=opt["backbone_lr"],
-        gripper_state_mean=float(stats["observation.state"]["mean"][6]),
-        gripper_state_std=float(stats["observation.state"]["std"][6]),
-        gripper_action_mean=float(relative_stats["mean"][6]),
-        gripper_action_std=float(relative_stats["std"][6]),
-        positive_scale_m=spec["positive_scale_m"],
-        positive_floor_m=spec["positive_floor_m"],
+        **gripper_args,
     )
     pcfg.drop_n_last_frames = 0
     subset = Subset(
@@ -233,10 +243,10 @@ def run(spec):
             dict(
                 joint_representation="relative",
                 horizon=horizon,
-                internal_action="absolute seven-axis target at t+k minus observed state at t",
+                internal_action=f"absolute {axes}-axis target at t+k minus observed state at t",
                 physical_output="decoded full absolute rad/m chunk at the same generation anchor",
                 state_std_floor_rad=spec["joint_state_std_floor_rad"],
-                gripper="positive softplus",
+                gripper="held at A outside policy" if axes == 6 else "positive softplus",
             ),
         )
         status.update(status="evaluating", final_checkpoint=str(cp))

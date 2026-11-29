@@ -1,4 +1,4 @@
-"""PiPER's explicit seven-dimensional, single-RGB SmolVLA contract."""
+"""PiPER arm and arm-with-gripper contracts for a single RGB SmolVLA policy."""
 
 from pathlib import Path
 
@@ -17,28 +17,29 @@ def check_contract(config):
         raise ValueError("expected an official SmolVLA checkpoint")
     if set(config.input_features) != {"observation.state", IMAGE_FEATURE}:
         raise ValueError("PiPER SmolVLA requires exactly state and d435 RGB")
-    if tuple(config.input_features["observation.state"].shape) != (7,):
-        raise ValueError("PiPER state must contain seven rad/m values")
+    shape = tuple(config.input_features["observation.state"].shape)
+    if shape not in ((6,), (7,)):
+        raise ValueError("PiPER state must contain six joints with an optional gripper")
     if tuple(config.input_features[IMAGE_FEATURE].shape) != (3, 480, 640):
         raise ValueError("PiPER RGB must be 640x480")
-    if set(config.output_features) != {"action"} or tuple(config.action_feature.shape) != (7,):
-        raise ValueError("PiPER action must contain seven rad/m values")
+    if set(config.output_features) != {"action"} or tuple(config.action_feature.shape) != shape:
+        raise ValueError("PiPER action and state axes must match")
     if config.adapt_to_pi_aloha or config.use_delta_joint_actions_aloha or config.empty_cameras:
         raise ValueError("PiPER does not use Aloha conversions or empty camera inputs")
     if config.n_obs_steps != 1 or config.chunk_size != 50:
         raise ValueError("this SmolVLA integration requires one observation and a 50-action chunk")
 
 
-def finetune_config(source_checkpoint, vlm_assets):
+def finetune_config(source_checkpoint, vlm_assets, *, action_dim=7):
     from lerobot.configs import FeatureType, PolicyFeature, PreTrainedConfig
     from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig  # noqa: F401
 
     config = PreTrainedConfig.from_pretrained(source_checkpoint)
     config.input_features = {
-        "observation.state": PolicyFeature(FeatureType.STATE, (7,)),
+        "observation.state": PolicyFeature(FeatureType.STATE, (action_dim,)),
         IMAGE_FEATURE: PolicyFeature(FeatureType.VISUAL, (3, 480, 640)),
     }
-    config.output_features = {"action": PolicyFeature(FeatureType.ACTION, (7,))}
+    config.output_features = {"action": PolicyFeature(FeatureType.ACTION, (action_dim,))}
     config.pretrained_path = Path(source_checkpoint)
     config.vlm_model_name = str(Path(vlm_assets).resolve())
     # The complete robot checkpoint supplies both VLM and action-expert weights.
@@ -63,6 +64,7 @@ class SmolVLAChunkPredictor:
 
     def __init__(self, model, preprocessor, postprocessor, task):
         check_contract(model.config)
+        self.action_dim = model.config.action_feature.shape[0]
         if not isinstance(task, str) or not task.strip():
             raise ValueError("SmolVLA requires a nonempty task instruction")
         self.model, self.preprocessor, self.postprocessor = model, preprocessor, postprocessor
@@ -201,8 +203,8 @@ class SmolVLAChunkPredictor:
         if image.dtype != np.uint8 or image.shape != (480, 640, 3):
             raise ValueError("SmolVLA requires 640x480 RGB uint8")
         state = np.asarray(state, dtype=np.float32)
-        if state.shape != (7,) or not np.isfinite(state).all():
-            raise ValueError("SmolVLA requires seven finite observed rad/m values")
+        if state.shape != (self.action_dim,) or not np.isfinite(state).all():
+            raise ValueError("SmolVLA state must match the checkpoint and be finite")
         batch = {
             IMAGE_FEATURE: torch.from_numpy(image).permute(2, 0, 1).contiguous().float() / 255.0,
             "observation.state": torch.from_numpy(state.copy()),
@@ -248,14 +250,14 @@ class SmolVLAChunkPredictor:
             model_actions = normalized[0].detach().float().cpu().numpy().copy()
             absolute = self.postprocessor(normalized.clone())
         result = absolute[0].detach().float().cpu().numpy().copy()
-        if result.shape != (50, 7) or not np.isfinite(result).all():
+        if result.shape != (50, self.action_dim) or not np.isfinite(result).all():
             raise ValueError("invalid decoded SmolVLA action chunk")
         from .execution_constraints import project_gripper
 
         execution = project_gripper(result, gripper_lower_bound)
         committed = (
             self.encode_execution_actions(execution)
-            if gripper_lower_bound == "zero"
+            if self.action_dim == 7 and gripper_lower_bound == "zero"
             else model_actions.copy()
         )
         return ActionChunk(

@@ -65,7 +65,7 @@ def objective_witness(model, batch, weight):
             native, _ = ORIGINAL_FORWARD(model, batch, noise, flow_time)
             tail_gradient = torch.autograd.grad(native, model.model.action_out_proj.weight)[0]
             require(
-                torch.count_nonzero(tail_gradient[7:]) == 0,
+                torch.count_nonzero(tail_gradient[model.config.action_feature.shape[0] :]) == 0,
                 "native flow loss supervises structural output padding",
             )
             torch.set_rng_state(cpu_rng)
@@ -107,8 +107,9 @@ def padding_and_reload_witness(spec, checkpoint, training, output, live_model, p
     checks = []
 
     def checked(prefix_pad_masks, past_key_values, x_t, timestep):
-        expected = timestep[:, None, None] * torch.as_tensor(epsilon, device=x_t.device)[..., 7:]
-        error = float((x_t[..., 7:] - expected).abs().max())
+        axes = predictor.action_dim
+        expected = timestep[:, None, None] * torch.as_tensor(epsilon, device=x_t.device)[..., axes:]
+        error = float((x_t[..., axes:] - expected).abs().max())
         require(error == 0, f"inference padding left the t*epsilon path: {error}")
         checks.append(error)
         return original(prefix_pad_masks, past_key_values, x_t, timestep)
@@ -122,7 +123,7 @@ def padding_and_reload_witness(spec, checkpoint, training, output, live_model, p
     reload_error = float(abs(first - expected_prediction).max())
     repeat_error = float(abs(first - second).max())
     require(
-        first.shape == (50, 7)
+        first.shape == (50, predictor.action_dim)
         and np.isfinite(first).all()
         and reload_error <= 1e-5
         and repeat_error <= 1e-5,
@@ -171,7 +172,7 @@ def run(spec):
     cfg.policy.drop_n_last_frames = 0
     require(
         cfg.policy.max_state_dim == cfg.policy.max_action_dim == 32
-        and cfg.policy.action_feature.shape == (7,),
+        and tuple(cfg.policy.action_feature.shape) == (raw_training.actions.shape[1],),
         "physical/padded dimensions differ",
     )
     cfg.policy.num_steps = 10
@@ -245,20 +246,21 @@ def run(spec):
         if result["updates"] == 0:
             require(not optimizer.state, "optimizer moments were inherited")
             actions, state = model.prepare_action(batch), model.prepare_state(batch)
+            axes = model.config.action_feature.shape[0]
             require(
                 actions.shape[-1] == state.shape[-1] == 32
-                and torch.count_nonzero(actions[..., 7:])
-                == torch.count_nonzero(state[..., 7:])
+                and torch.count_nonzero(actions[..., axes:])
+                == torch.count_nonzero(state[..., axes:])
                 == 0,
                 "nonzero structural state/action padding",
             )
             result["first_batch_indices"] = batch["index"].detach().cpu().tolist()
             result["training_padding"] = dict(
-                real_dim=7,
+                real_dim=axes,
                 padded_dim=32,
                 zero_state_tail=True,
                 zero_action_target_tail=True,
-                loss_dimensions=7,
+                loss_dimensions=axes,
             )
             if spec["witness"]:
                 result["objective_witness"] = objective_witness(

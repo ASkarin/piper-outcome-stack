@@ -68,3 +68,20 @@ def test_wrong_robot_adaptations_are_rejected(field, value):
     setattr(cfg, field, value)
     with pytest.raises(ValueError, match="Aloha"):
         check_contract(cfg)
+
+
+def test_six_joint_smolvla_uses_only_six_finite_values():
+    cfg = config()
+    cfg.input_features["observation.state"].shape = (6,)
+    cfg.action_feature.shape = (6,)
+    model = NS(
+        config=cfg,
+        model=NS(denoise_step=None, sample_noise=lambda shape, device: torch.zeros(shape)),
+        reset=lambda: None,
+        predict_action_chunk=lambda batch, **kw: torch.ones(1, 50, 6),
+    )
+    p = SmolVLAChunkPredictor(model, lambda x: x, lambda x: x, TASK_A)
+    image = np.zeros((480, 640, 3), dtype=np.uint8)
+    assert p.predict_chunk(image, np.zeros(6), gripper_lower_bound="zero").actions.shape == (50, 6)
+    with pytest.raises(ValueError):
+        p.predict(image, np.zeros(7))

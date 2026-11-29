@@ -35,9 +35,17 @@ def validate_task(spec, task):
 
 
 def make_views(spec):
-    train = RetainedDataset(spec["train_sources"], repo_id="local/smolvla-retained-train")
+    contract = spec.get("input_contract", {})
+    action_dim = contract.get("action_dim", 7)
+    if action_dim not in (6, 7) or contract.get("state_dim", 7) != action_dim:
+        raise ValueError("PiPER training requires matching six- or seven-axis state and action")
+    train = RetainedDataset(
+        spec["train_sources"], repo_id="local/smolvla-retained-train", arm_only=action_dim == 6
+    )
     development = RetainedDataset(
-        spec["development_sources"], repo_id="local/smolvla-retained-development"
+        spec["development_sources"],
+        repo_id="local/smolvla-retained-development",
+        arm_only=action_dim == 6,
     )
     require_disjoint_sessions(train, development)
     for view in (train, development):
@@ -95,7 +103,11 @@ def parameter_report(model):
 
 
 def configured_policy(spec):
-    cfg = finetune_config(spec["source_checkpoint"], spec["vlm_assets"])
+    cfg = finetune_config(
+        spec["source_checkpoint"],
+        spec["vlm_assets"],
+        action_dim=spec["input_contract"].get("action_dim", 7),
+    )
     cfg.optimizer_lr = spec["optimization"]["learning_rate"]
     cfg.scheduler_warmup_steps = spec["optimization"]["warmup_steps"]
     cfg.scheduler_decay_steps = spec["budget"]["max_steps"]

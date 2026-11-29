@@ -37,6 +37,7 @@ def test_future_chunk_never_crosses_episode_or_source_boundary():
             }
 
     view = RetainedDataset.__new__(RetainedDataset)
+    view.arm_only = False
     view.num_frames, view.chunk_size = 6, 4
     view.parts = [(Source(0), np.array([1, 4, 5, 7])), (Source(100), np.array([2, 3]))]
     view.part_ends, view.starts, view.ends = [4, 6], [0, 2, 4], [2, 4, 6]

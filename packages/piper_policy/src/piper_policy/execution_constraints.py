@@ -5,12 +5,12 @@ import numpy as np
 
 def project_gripper(actions, mode):
     source = np.asarray(actions)
-    if source.ndim < 1 or source.shape[-1] != 7 or not np.isfinite(source).all():
-        raise ValueError("execution targets require finite seven-dimensional actions")
+    if source.ndim < 1 or source.shape[-1] not in (6, 7) or not np.isfinite(source).all():
+        raise ValueError("execution targets require finite six- or seven-dimensional actions")
     if mode not in ("strict", "zero"):
         raise ValueError("gripper lower-bound mode must be strict or zero")
     target = source.copy()
-    if mode == "zero":
+    if mode == "zero" and source.shape[-1] == 7:
         target[..., 6] = np.maximum(0, target[..., 6])
     return target
 
