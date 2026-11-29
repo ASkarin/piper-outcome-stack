@@ -78,7 +78,11 @@ def configure_recording(config, split):
         for position in STARTS
     }
     cfg = deepcopy(config)
-    cfg.pop("task_c")
+    capture = cfg.pop("task_c")
+    if "recording_safety_path" in capture:
+        cfg["robot"]["safety_path"] = text_field(
+            capture["recording_safety_path"], "task_c.recording_safety_path"
+        )
     cfg.pop("policy", None)
     dataset = cfg["dataset"]
     if dataset.get("fps") != 50:

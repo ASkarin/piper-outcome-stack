@@ -18,6 +18,8 @@
 
 采集使用活动 operator profile 中的 `record_c_config`。D435 彩色流和状态/实际下发动作保留，阶段 C 部署配置关闭深度流和深度导出。默认控制/Dataset 50 Hz，彩色流 640×480 / 60 fps。记录文件位于各自根目录的 `task-c/train/` 或 `task-c/development/`。终端打印的 Session 是含 config.json 的会话目录。
 
+本场景新采集的工具点离桌下限为 10 mm。`task_c.recording_safety_path` 指向采集专用配置，两种采集用途都把它保存为会话里的 `safety.json`。策略检查与试推读取模型配置中的 `robot.safety_path`，本场景执行下限为 8 mm。
+
 ```bash
 piper convert <Session目录>
 piper audit <Session目录>

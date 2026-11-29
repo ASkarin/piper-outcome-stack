@@ -191,6 +191,10 @@ def test_smolvla_routes_frozen_recipe_and_verify_only_does_not_load_models(tmp_p
 def test_pusht_record_shortcut(tmp_path, monkeypatch, extra, split, goal_count):
     p = profile(tmp_path)
     reference, goal = tmp_path / "start-03.png", tmp_path / "target-G.png"
+    policy_safety = tmp_path / "policy-safety.json"
+    capture_safety = tmp_path / "capture-safety.json"
+    policy_safety.write_text(json.dumps({"workspace_lower_m": [0.05, -0.46, 0.008]}))
+    capture_safety.write_text(json.dumps({"workspace_lower_m": [0.05, -0.46, 0.010]}))
     for number in ("01", "02", "03"):
         (tmp_path / f"start-{number}.png").touch()
     goal.touch()
@@ -198,10 +202,12 @@ def test_pusht_record_shortcut(tmp_path, monkeypatch, extra, split, goal_count):
         "robot": {
             "scene": {"scene_id": "synthetic-C"},
             "cameras": {"d435": {"use_rgb": True, "use_depth": False}},
+            "safety_path": str(policy_safety),
         },
         "teleop": {},
         "dataset": {"fps": 50, "num_episodes": 2},
         "task_c": {
+            "recording_safety_path": str(capture_safety),
             "start_reference": str(reference),
             "goal_reference": str(goal),
             "position_id": "start-03",
@@ -221,6 +227,9 @@ def test_pusht_record_shortcut(tmp_path, monkeypatch, extra, split, goal_count):
     op.main(["--profile", str(profile_path), "record", "c", *extra])
     cmd, run = calls[0]
     saved = json.loads((run / "config.json").read_text())
+    assert Path(saved["robot"]["safety_path"]) == run / "safety.json"
+    assert json.loads((run / "safety.json").read_text()) == json.loads(capture_safety.read_text())
+    assert json.loads(config_path.read_text())["robot"]["safety_path"] == str(policy_safety)
     assert cmd[:4] == ["sudo", "piper-socketcan", "exec", "--"]
     assert (
         f"/task-c/{split}/" in saved["raw_root"] and f"/task-c/{split}/" in saved["dataset"]["root"]
