@@ -249,6 +249,80 @@ def test_pusht_record_shortcut(tmp_path, monkeypatch, extra, split, goal_count):
     assert not saved["export_depth"]
 
 
+def test_new_c_raw_volume_does_not_redirect_the_dataset_or_other_tasks(tmp_path, monkeypatch):
+    p = profile(tmp_path)
+    storage_root = tmp_path / "nvme"
+    storage_root.mkdir()
+    p["record_c_storage"] = {
+        "raw_parent": str(storage_root),
+        "ssd_mount": "/",
+        "ssd_uuid": "internal",
+    }
+    p["record_c_config"] = p["record_config"]
+    from piper_outcome_stack import task_c
+
+    monkeypatch.setattr(
+        task_c,
+        "configure_recording",
+        lambda cfg, split: {
+            **cfg,
+            "recording_split": split,
+            "dataset": {"num_episodes": 50},
+        },
+    )
+    probes = []
+
+    def findmnt(cmd, **kwargs):
+        probes.append(cmd)
+        return NS(
+            returncode=0, stdout="internal" if cmd[3] in ("/", str(storage_root)) else "measured"
+        )
+
+    monkeypatch.setattr(op.subprocess, "run", findmnt)
+    monkeypatch.setattr(provenance, "capture", lambda *args: None)
+    captures = []
+    monkeypatch.setattr(
+        op,
+        "logged",
+        lambda cmd, run: captures.append(json.loads((run / "config.json").read_text())) or 0,
+    )
+    op.execute(NS(command="record", mode="c", split="train"), p)
+    op.execute(NS(command="record", mode="a"), p)
+    assert Path(captures[0]["raw_root"]).is_relative_to(storage_root)
+    assert Path(captures[1]["raw_root"]).is_relative_to(p["raw_parent"])
+    assert all(Path(c["dataset"]["root"]).is_relative_to(p["dataset_parent"]) for c in captures)
+    assert [cmd[2:4] for cmd in probes] == [
+        ["-M", "/"],
+        ["-T", str(storage_root)],
+        ["-M", p["ssd_mount"]],
+    ]
+
+
+def test_conversion_requires_the_external_dataset_destination_when_raw_is_internal(
+    tmp_path, monkeypatch
+):
+    p = profile(tmp_path)
+    p["ssd_mount"] = str(tmp_path / "external")
+    session = tmp_path / "session"
+    session.mkdir()
+    (session / "config.json").write_text(
+        json.dumps(
+            {
+                "raw_root": str(tmp_path / "nvme" / "raw"),
+                "dataset": {"root": str(tmp_path / "external" / "data"), "repo_id": "local/test"},
+            }
+        )
+    )
+    monkeypatch.setattr(op.subprocess, "run", lambda *a, **kw: NS(returncode=1, stdout=""))
+    monkeypatch.setattr(
+        op.subprocess,
+        "call",
+        lambda *a: pytest.fail("conversion started without destination volume"),
+    )
+    with pytest.raises(ValueError, match="SSD未挂载"):
+        op.execute(NS(command="convert", session=session), p)
+
+
 def test_start_is_selected_in_the_preparation_menu():
     with pytest.raises(SystemExit):
         op.main(["record", "c", "--start", "01"])

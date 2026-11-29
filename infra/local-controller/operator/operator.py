@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import tempfile
 
@@ -98,6 +99,21 @@ def configure_b_session(cfg, args):
     return cfg
 
 
+def require_storage_mount(storage, *, path=None):
+    target = ["-M", storage["ssd_mount"]] if path is None else ["-T", str(path)]
+    mounted = subprocess.run(
+        ["findmnt", "-rn", *target, "-o", "UUID"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if mounted.returncode != 0 or mounted.stdout.strip() != storage["ssd_uuid"]:
+        raise ValueError(
+            f"采集SSD未挂载到 {path or storage['ssd_mount']}（预期UUID {storage['ssd_uuid']}）。"
+            "请在控制机终端核对存储卷。"
+        )
+
+
 def execute(args, profile):
     cli = str(Path(profile["python"]).parent / "piper-outcome-stack")
     if args.command == "smolvla":
@@ -173,17 +189,14 @@ def execute(args, profile):
             mode != "b" and getattr(args, "layout", None)
         ):
             raise ValueError("--layout仅用于B采集；--split用于B/C采集")
-        root = Path(profile["raw_parent"])
-        mounted = subprocess.run(
-            ["findmnt", "-rn", "-M", profile["ssd_mount"], "-o", "UUID"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if mounted.returncode != 0 or mounted.stdout.strip() != profile["ssd_uuid"]:
-            raise ValueError(
-                f"采集SSD未挂载到 {profile['ssd_mount']}（预期UUID {profile['ssd_uuid']}）；"
-                "请在控制机终端挂载后再试。尚未连接设备。"
+        storage = profile.get("record_c_storage", profile) if mode == "c" else profile
+        root = Path(storage["raw_parent"])
+        require_storage_mount(storage)
+        if storage is not profile:
+            # This C raw folder is provisioned on the explicitly chosen volume.
+            require_storage_mount(storage, path=root)
+            print(
+                f"C 原始数据暂存于 {root}，当前可用 {shutil.disk_usage(root).free / 2**30:.1f} GiB。"
             )
         try:
             root.mkdir(parents=True, exist_ok=True)
@@ -271,6 +284,8 @@ def execute(args, profile):
     cfg = load(Path(args.session) / "config.json")
     ds = cfg["dataset"]
     if args.command == "convert":
+        if Path(ds["root"]).is_relative_to(Path(profile["ssd_mount"])):
+            require_storage_mount(profile)
         command = [
             cli,
             "xbox-convert",
