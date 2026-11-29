@@ -58,6 +58,8 @@ New default raw/Dataset sessions use the SSD `piper-data/raw/xbox-50hz` and
 `piper-data/datasets/xbox-50hz` directories. Existing datasets and run snapshots
 keep their original rates and semantics.
 
+Stage C uses the `record_c_storage` entry in the operator profile when a dedicated raw volume is configured. The controller currently stages its new C raw sessions on the internal NVMe. The Dataset destination is still on the external SSD. Each session records both resolved paths.
+
 The gripper reference is time-based, capped at 120 mm/s, with 1.2 m/s² ramp and
 8 mm lead. A/Y use incremental full-route validation while holding. Per-cycle
 XYZ/rotation input is 2.5 mm/0.5 degrees. Approved teleoperation defaults

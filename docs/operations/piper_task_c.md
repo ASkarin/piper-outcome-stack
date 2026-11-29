@@ -20,6 +20,8 @@
 
 本场景新采集的工具点离桌下限为 10 mm。`task_c.recording_safety_path` 指向采集专用配置，两种采集用途都把它保存为会话里的 `safety.json`。策略检查与试推读取模型配置中的 `robot.safety_path`，本场景执行下限为 8 mm。
 
+控制机上的新 C 会话使用活动 profile 的 `record_c_storage` 暂存原始数据。当前为内置 NVMe 上的 `~/piper-data-staging/raw/xbox-50hz/task-c/`。启动时核对实际存储卷 UUID 并显示剩余空间。转换仍从该次会话 `config.json` 记录的原始目录读取，将 LeRobot Dataset 写到外置盘的 `piper-data/datasets/xbox-50hz/task-c/`。
+
 ```bash
 piper convert <Session目录>
 piper audit <Session目录>
