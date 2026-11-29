@@ -437,3 +437,17 @@ def test_six_axis_references_keep_full_feedback_for_workspace(monkeypatch, famil
         ex = NS(predictor=NS(predict_chunk=predict), n_action_steps=25, rtc_initial_delay=20)
         ref.verify_rtc_reference(ex, recorded, None)
         assert len(checks) == 51
+
+
+def test_fixed_opening_trial_confirms_even_a_single_verified_start(c_config, monkeypatch):
+    from piper_outcome_stack import task_c_execution as execution
+
+    c_config["policy"].update(start_ids=["start-01"], fixed_gripper_m=0.0011)
+    monkeypatch.setattr("builtins.input", lambda prompt: "3")
+    with pytest.raises(ValueError, match="起点"):
+        execution.trial_start(c_config, "run")
+    monkeypatch.setattr("builtins.input", lambda prompt: "1")
+    starts, selection = execution.trial_start(c_config, "run")
+    assert starts == ["start-01"] and selection["position"] == "start-01"
+    monkeypatch.setattr("builtins.input", lambda prompt: "q")
+    assert execution.trial_start(c_config, "run") == (["start-01"], None)

@@ -12,7 +12,8 @@ from .task_c import ACT_EXECUTION_RECIPE, EXECUTION_RECIPE, POSITION, select_tas
 
 def trial_start(config, mode):
     """Take the physical setup from the model's allowed starts, before connecting to devices."""
-    starts = (config.get("policy") or {}).get("start_ids", [POSITION])
+    policy = config.get("policy") or {}
+    starts = policy.get("start_ids", [POSITION])
     if (
         not isinstance(starts, list)
         or not starts
@@ -24,7 +25,7 @@ def trial_start(config, mode):
     for position in starts:
         selected = select_task(config, position=position)
         options[str(int(position.removeprefix("start-")))] = selected
-    if mode == "check" or len(options) == 1:
+    if mode == "check" or (len(options) == 1 and policy.get("fixed_gripper_m") is None):
         return starts, next(iter(options.values()))
     print("本轮 T 块起点", flush=True)
     for key, selected in options.items():
