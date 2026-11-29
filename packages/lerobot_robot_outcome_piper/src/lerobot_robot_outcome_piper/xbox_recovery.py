@@ -1,7 +1,7 @@
 """Revalidate and extract sealed Xbox episodes; never modify a failed original."""
 
 import argparse
-import copy
+from collections import Counter
 import json
 import shutil
 from pathlib import Path
@@ -78,6 +78,113 @@ def audit_raw(root):
     return verify_telemetry(root, RawDatasetView(root))
 
 
+def write_sealed_telemetry(source, output, selected, remap):
+    """Stream the selected source attempts in order without retaining all frame dictionaries."""
+    seen = set()
+    for log in sorted((source / "telemetry").glob("*/events.jsonl")):
+        saved, requests, failures = {}, {}, []
+        with log.open() as inputs:
+            for line in inputs:
+                event = json.loads(line)
+                kind = event["event"]
+                if kind == "failed":
+                    failures.append(event)
+                if event.get("episode_index") not in selected or kind not in (
+                    "episode_saved",
+                    "episode_save_requested",
+                ):
+                    continue
+                key = (event["episode_index"], event["attempt"])
+                (saved if kind == "episode_saved" else requests)[key] = event
+        # A persisted save request plus a sealed attempt can survive a post-seal fault.
+        for key, request in requests.items():
+            saved.setdefault(
+                key, dict(request, event="episode_saved", frames=selected[key[0]][1]["frames"])
+            )
+        if not saved:
+            continue
+        owned = {key[0] for key in saved}
+        if len(owned) != len(saved) or owned & seen:
+            raise ValueError("ambiguous telemetry episode ownership")
+        seen.update(owned)
+        directory = output / "telemetry" / log.parent.name
+        directory.mkdir(parents=True)
+        counts, outcomes = Counter(), set()
+        with log.open() as inputs, (directory / "events.jsonl").open("x") as stream:
+
+            def emit(event):
+                stream.write(json.dumps(event, allow_nan=False) + "\n")
+
+            for line in inputs:
+                entry = json.loads(line)
+                kind = entry["event"]
+                key = entry.get("episode_index"), entry.get("attempt")
+                if kind not in ("session", "hold_reference", "teleoperation_config") and (
+                    key not in saved
+                    or kind
+                    not in (
+                        "frame_pending",
+                        "episode_started",
+                        "episode_save_requested",
+                        "episode_outcome",
+                    )
+                ):
+                    continue
+                if "episode_index" in entry:
+                    entry["source_episode_index"] = key[0]
+                    entry["episode_index"] = remap[key[0]]
+                emit(entry)
+                if kind == "frame_pending":
+                    counts[key] += 1
+                elif kind == "episode_outcome":
+                    outcomes.add(key)
+                for item in entry.get("raw_depth", {}).values():
+                    target = output / item["path"]
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source / item["path"], target)
+            for (old, attempt), event in saved.items():
+                key = old, attempt
+                if counts[key] != selected[old][1]["frames"] or event["frames"] != counts[key]:
+                    raise ValueError("seal and telemetry frame counts differ")
+                emit(
+                    dict(
+                        event,
+                        event="episode_saved",
+                        episode_index=remap[old],
+                        source_episode_index=old,
+                    )
+                )
+                if key not in outcomes:
+                    request = requests.get(key)
+                    emit(
+                        dict(
+                            request or {},
+                            event="episode_outcome",
+                            episode_index=remap[old],
+                            source_episode_index=old,
+                            attempt=attempt,
+                            task_outcome="unknown" if request is None else request["task_outcome"],
+                            position_id=None if request is None else request.get("position_id"),
+                            data_valid=True if request is None else request.get("data_valid", True),
+                            outcome_source="not_recorded"
+                            if request is None
+                            else "persisted_save_request",
+                        )
+                    )
+            emit(dict(event="recovered_sealed", source_events=str(log), original_failures=failures))
+        write_json(
+            directory / "complete.json",
+            dict(
+                status="complete",
+                frames=sum(counts.values()),
+                episodes=[remap[k[0]] for k in saved],
+                recovered_from=str(log),
+            ),
+        )
+    if seen != set(selected):
+        raise ValueError("sealed episode lacks persisted save evidence")
+
+
 def recover_sealed(source, output, episodes):
     source, output = Path(source).resolve(), Path(output).resolve()
     original_capture = read(source / "capture.json")
@@ -122,117 +229,7 @@ def recover_sealed(source, output, episodes):
                     frames=result["frames"],
                 )
             )
-        seen = set()
-        for log in sorted((source / "telemetry").glob("*/events.jsonl")):
-            events = [json.loads(line) for line in log.open()]
-            saved = {
-                (e["episode_index"], e["attempt"]): e
-                for e in events
-                if e["event"] == "episode_saved" and e["episode_index"] in selected
-            }
-            # A post-seal fault may precede episode_saved, but the persisted save
-            # request + sealed result + full revalidation can recover that episode.
-            for e in events:
-                if e["event"] == "episode_save_requested" and e["episode_index"] in selected:
-                    saved.setdefault(
-                        (e["episode_index"], e["attempt"]),
-                        dict(
-                            e,
-                            event="episode_saved",
-                            frames=selected[e["episode_index"]][1]["frames"],
-                        ),
-                    )
-            if not saved:
-                continue
-            if seen.intersection(k[0] for k in saved):
-                raise ValueError("ambiguous telemetry episode ownership")
-            seen.update(k[0] for k in saved)
-            directory = output / "telemetry" / log.parent.name
-            directory.mkdir(parents=True)
-            retained = []
-            for e in events:
-                key = (e.get("episode_index"), e.get("attempt"))
-                if e["event"] in ("session", "hold_reference", "teleoperation_config") or (
-                    key in saved
-                    and e["event"]
-                    in (
-                        "frame_pending",
-                        "episode_started",
-                        "episode_save_requested",
-                        "episode_outcome",
-                    )
-                ):
-                    entry = copy.deepcopy(e)
-                    if "episode_index" in entry:
-                        entry["source_episode_index"] = entry["episode_index"]
-                        entry["episode_index"] = remap[entry["episode_index"]]
-                    retained.append(entry)
-                    for item in entry.get("raw_depth", {}).values():
-                        target = output / item["path"]
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(source / item["path"], target)
-            for (old, attempt), e in saved.items():
-                count = sum(
-                    v["event"] == "frame_pending"
-                    and v.get("episode_index") == remap[old]
-                    and v.get("attempt") == attempt
-                    for v in retained
-                )
-                if count != selected[old][1]["frames"] or e["frames"] != count:
-                    raise ValueError("seal and telemetry frame counts differ")
-                retained.append(
-                    dict(
-                        e, event="episode_saved", episode_index=remap[old], source_episode_index=old
-                    )
-                )
-                if not any(
-                    v["event"] == "episode_outcome" and v.get("episode_index") == remap[old]
-                    for v in retained
-                ):
-                    request = next(
-                        (
-                            v
-                            for v in retained
-                            if v["event"] == "episode_save_requested"
-                            and v["episode_index"] == remap[old]
-                        ),
-                        None,
-                    )
-                    retained.append(
-                        dict(
-                            request or {},
-                            event="episode_outcome",
-                            episode_index=remap[old],
-                            attempt=attempt,
-                            task_outcome="unknown" if request is None else request["task_outcome"],
-                            position_id=None if request is None else request["position_id"],
-                            data_valid=True if request is None else request.get("data_valid", True),
-                            outcome_source="not_recorded"
-                            if request is None
-                            else "persisted_save_request",
-                        )
-                    )
-            retained.append(
-                dict(
-                    event="recovered_sealed",
-                    source_events=str(log),
-                    original_failures=[e for e in events if e["event"] == "failed"],
-                )
-            )
-            (directory / "events.jsonl").write_text(
-                "".join(json.dumps(e, allow_nan=False) + "\n" for e in retained)
-            )
-            write_json(
-                directory / "complete.json",
-                dict(
-                    status="complete",
-                    frames=sum(e["frames"] for e in saved.values()),
-                    episodes=[remap[k[0]] for k in saved],
-                    recovered_from=str(log),
-                ),
-            )
-        if seen != set(selected):
-            raise ValueError("sealed episode lacks persisted save evidence")
+        write_sealed_telemetry(source, output, selected, remap)
         report.update(audit=audit_raw(output), status="complete")
         write_json(output / "recovery.json", report)
         write_json(output / "capture.json", {"status": "closed", "recovered_from": str(source)})

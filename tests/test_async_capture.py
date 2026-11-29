@@ -423,3 +423,43 @@ def test_parallel_payload_completion_never_publishes_a_later_frame_first(
         ]
         assert [r["frame_index"] for r in rows] == [0, 1]
         assert [r["frame_index"] for r in events if r["event"] == "frame_written"] == [0, 1]
+
+
+def test_sealed_conversion_uses_original_payloads_and_leaves_failed_capture_intact(tmp_path):
+    raw, robot, audit = setup(tmp_path)
+    audit.prepare_episode().result()
+    for idx in range(3):
+        audit.add_frame(frame(robot, idx))
+    audit.emit(
+        "episode_save_requested",
+        episode_index=0,
+        attempt=0,
+        position_id="start-02",
+        task_outcome="success",
+    )
+    audit.save_episode()
+    audit.prepare_episode().result()
+    audit.add_frame(frame(robot, 3))
+    raw.finalize()
+    raw.finish_capture(False)
+    audit.close()
+    before = {f.relative_to(raw.root): f.read_bytes() for f in raw.root.rglob("*") if f.is_file()}
+    target = tmp_path / "sealed-dataset"
+    with pytest.raises(ValueError, match="normally closed"):
+        convert(raw.root, target, "local/sealed-test")
+    report = convert(raw.root, target, "local/sealed-test", sealed_only=True)
+    assert (
+        report["source_episodes"] == 1
+        and report["frames"] == 3
+        and report["source"] == str(raw.root.resolve())
+    )
+    assert json.loads((target / "sealed-recovery.json").read_text())["episodes"] == [0]
+    assert json.loads((target / "demonstration-segments.json").read_text())[
+        "source_capture"
+    ] == str(raw.root.resolve())
+    assert before == {
+        f.relative_to(raw.root): f.read_bytes() for f in raw.root.rglob("*") if f.is_file()
+    }
+    evidence = next((target / "telemetry").glob("*/events.jsonl"))
+    outcomes = [r for ln in evidence.open() if (r := json.loads(ln))["event"] == "episode_outcome"]
+    assert [r["task_outcome"] for r in outcomes] == ["success"]

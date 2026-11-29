@@ -300,15 +300,53 @@ class RawFrames:
             self._shutdown()
 
 
-def convert(raw_root, output, repo_id):
+def convert(raw_root, output, repo_id, *, sealed_only=False):
+    from tempfile import TemporaryDirectory
+    from .xbox_recovery import write_sealed_telemetry
+
+    raw_root, output = Path(raw_root), Path(output)
+    status = json.loads((raw_root / "capture.json").read_text())["status"]
+    if not sealed_only:
+        if status != "closed":
+            raise ValueError("conversion requires a normally closed raw capture")
+        return _convert(raw_root, output, repo_id, telemetry_root=raw_root)
+    if status != "failed":
+        raise ValueError("sealed-only conversion requires an ended failed capture")
+    selected = {}
+    for path in (raw_root / "attempts").iterdir():
+        result = json.loads((path / "result.json").read_text())
+        if result["status"] == "saved":
+            index = result["episode_index"]
+            if index in selected:
+                raise ValueError("ambiguous sealed episode")
+            selected[index] = path, result
+    if not selected or sorted(selected) != list(range(len(selected))):
+        raise ValueError("sealed-only conversion requires contiguous saved episode indices")
+    with TemporaryDirectory(prefix="piper-sealed-telemetry-") as temporary:
+        metadata = Path(temporary)
+        write_sealed_telemetry(raw_root, metadata, selected, {i: i for i in selected})
+        report = _convert(raw_root, output, repo_id, telemetry_root=metadata)
+    write_json(
+        output / "sealed-recovery.json",
+        dict(
+            status="complete",
+            source=str(raw_root.resolve()),
+            original_capture_status=status,
+            excluded_unsealed=True,
+            episodes=sorted(selected),
+            raw_frames=sum(result["frames"] for _, result in selected.values()),
+            retained_frames=report["frames"],
+        ),
+    )
+    return report
+
+
+def _convert(raw_root, output, repo_id, *, telemetry_root):
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
     from lerobot.configs.video import RGBEncoderConfig, DepthEncoderConfig
     from .action_audit import verify_telemetry
     from .episode_save import compress_depth_file
 
-    raw_root, output = Path(raw_root), Path(output)
-    if json.loads((raw_root / "capture.json").read_text())["status"] != "closed":
-        raise ValueError("conversion requires a normally closed raw capture")
     spec = json.loads((raw_root / "raw.json").read_text())
     if spec["schema"] != "piper-xbox-raw-v1":
         raise ValueError("not Xbox raw data")
@@ -326,11 +364,11 @@ def convert(raw_root, output, repo_id):
     for key, cls in (("rgb_encoder", RGBEncoderConfig), ("depth_encoder", DepthEncoderConfig)):
         if options.get(key) is not None:
             options[key] = cls(**options[key])
-    from .xbox_recovery import audit_raw
+    from .xbox_recovery import RawDatasetView
     from .demonstration_segments import segments_from_telemetry
 
-    audit_raw(raw_root)
-    selection = segments_from_telemetry(raw_root)
+    verify_telemetry(telemetry_root, RawDatasetView(raw_root))
+    selection = segments_from_telemetry(telemetry_root)
     if not selection["segments"]:
         raise ValueError("capture has no eligible continuous demonstration segments")
     by_episode = {}
@@ -384,7 +422,7 @@ def convert(raw_root, output, repo_id):
     finally:
         ds.finalize()
     encoding_s = time.monotonic() - started
-    shutil.copytree(raw_root / "telemetry", output / "telemetry")
+    shutil.copytree(telemetry_root / "telemetry", output / "telemetry")
     compression_started = time.monotonic()
     for path in (output / "telemetry").glob("*/raw_depth/*/*.npz"):
         compress_depth_file(path, "npz")
@@ -410,7 +448,9 @@ def convert(raw_root, output, repo_id):
     )
     from .pause_review import candidates
 
-    write_json(output / "pause-candidates.json", candidates(raw_root))
+    pauses = candidates(raw_root if telemetry_root == raw_root else output)
+    pauses["source"] = str(raw_root.resolve())
+    write_json(output / "pause-candidates.json", pauses)
     write_json(output / "xbox-conversion.json", report)
     return report
 
@@ -420,6 +460,16 @@ def main(argv=None):
     parser.add_argument("--raw-root", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--repo-id", required=True)
+    parser.add_argument(
+        "--sealed-only",
+        action="store_true",
+        help="Recover and convert only sealed episodes of an ended failed capture",
+    )
     args = parser.parse_args(argv)
-    print(json.dumps(convert(args.raw_root, args.output, args.repo_id), indent=2))
+    print(
+        json.dumps(
+            convert(args.raw_root, args.output, args.repo_id, sealed_only=args.sealed_only),
+            indent=2,
+        )
+    )
     return 0
