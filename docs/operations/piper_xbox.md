@@ -41,6 +41,8 @@ After normal exit, run the printed command separately:
 piper-outcome-stack xbox-convert --raw-root "<raw>" --output "<new-dataset>" --repo-id local/"<name>"
 ```
 
+For an ended failed capture, add `--sealed-only` to recover its contiguous, sealed episodes into a new Dataset. This path matches save evidence and frame counts, audits the original payloads against the retained telemetry, and records the source in `sealed-recovery.json`. It leaves the failed capture intact.
+
 Conversion preserves originals and uses official Dataset save/finalize/reload,
 lossless compression and source audit. Xbox N frames produce N actual-command
 rows; teaching keeps its separate N-1 next-measured-state rule. Interrupted raw
