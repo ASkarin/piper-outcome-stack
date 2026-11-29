@@ -64,12 +64,15 @@ class SmolVLAChunkPredictor:
 
     def __init__(self, model, preprocessor, postprocessor, task):
         check_contract(model.config)
-        self.action_dim = model.config.action_feature.shape[0]
         if not isinstance(task, str) or not task.strip():
             raise ValueError("SmolVLA requires a nonempty task instruction")
         self.model, self.preprocessor, self.postprocessor = model, preprocessor, postprocessor
         self.task = task
         self.configure_action_steps(model.config.n_action_steps)
+
+    @property
+    def action_dim(self):
+        return self.model.config.action_feature.shape[0]
 
     @classmethod
     def from_checkpoint(cls, checkpoint, *, task, vlm_assets=None):

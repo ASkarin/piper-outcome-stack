@@ -273,7 +273,10 @@ def test_prepare_uses_reference_task_and_exact_closeout_recipe(c_config, tmp_pat
         return NS(actions=second, execution_actions=projected)
 
     predictor = NS(
-        model=model, predict_chunk=predict, configure_rtc=lambda *a, **kw: calls.append(kw)
+        model=model,
+        action_dim=7,
+        predict_chunk=predict,
+        configure_rtc=lambda *a, **kw: calls.append(kw),
     )
 
     def load(path, *, task, vlm_assets):
@@ -382,3 +385,55 @@ def test_act_reference_checks_absolute_ensemble_and_rejects_family_mix(tmp_path,
     reference["expected_ensemble_targets"][0, 1, 0] += 0.1
     with pytest.raises(ValueError, match="reference mismatch: sample=0 TE"):
         ref.verify_act_reference(policy, reference, None)
+
+
+@pytest.mark.parametrize("family", ["act", "smolvla"])
+def test_six_axis_references_keep_full_feedback_for_workspace(monkeypatch, family):
+    import numpy as np
+    from types import SimpleNamespace as NS
+    from piper_outcome_stack import task_c_reference as ref
+
+    state = np.array([0.01] * 6 + [0.0010])
+    chunk = np.repeat(state[None, :6], 50, axis=0)
+    recorded = dict(
+        images=np.zeros((1, 480, 640, 3), np.uint8),
+        states=state[None],
+        expected_absolute_chunks=chunk[None],
+        expected_ensemble_targets=chunk[None, :2],
+        seeds=np.array([1]),
+        rtc_seeds=np.array([2]),
+        expected_rtc_chunks=chunk[None],
+        expected_rtc_execution_chunks=chunk[None],
+    )
+    checks = []
+
+    def verify(q, target, safety):
+        assert len(q) == 7 and q[6] == state[6] and target.shape == (6,)
+        checks.append(1)
+        return {"status": "passed"}
+
+    monkeypatch.setattr(ref, "recorded_target_check", verify)
+    if family == "act":
+
+        def execute(image, q, index):
+            np.testing.assert_array_equal(q, state[:6])
+            return chunk, index, True
+
+        policy = NS(
+            execution_chunk=execute,
+            reset_execution=lambda: None,
+            select_target=lambda c, chunk_index, new_chunk: c[chunk_index],
+        )
+        ref.verify_act_reference(policy, recorded, None)
+        assert len(checks) == 2
+    else:
+
+        def predict(image, q, **kw):
+            np.testing.assert_array_equal(q, state[:6])
+            if "previous_model_actions" in kw:
+                assert kw["previous_model_actions"].shape == (25, 6)
+            return NS(actions=chunk, committed_model_actions=chunk, execution_actions=chunk)
+
+        ex = NS(predictor=NS(predict_chunk=predict), n_action_steps=25, rtc_initial_delay=20)
+        ref.verify_rtc_reference(ex, recorded, None)
+        assert len(checks) == 51

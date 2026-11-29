@@ -89,6 +89,7 @@ def _run_policy_trial(
     completion_detector=None,
     candidate_fn=None,
     gripper_reference_settings=None,
+    fixed_gripper_m=None,
     clock=time.monotonic,
     sleep=time.sleep,
 ):
@@ -185,6 +186,7 @@ def _run_policy_trial(
                     control=control,
                     epoch=epoch,
                     gripper_reference_settings=gripper_reference_settings,
+                    **({"fixed_gripper_m": fixed_gripper_m} if fixed_gripper_m is not None else {}),
                 )
             except ValueError as exc:
                 row.update(phase="candidate_rejected", error=str(exc))
@@ -207,6 +209,7 @@ def _run_policy_trial(
                 break
             action = OutcomePiperAction(target, intent="run", epoch=epoch)
             action.gripper_plan = details.get("gripper_plan")
+            action.fixed_gripper_m = fixed_gripper_m
             action.generated_monotonic_s = generated
             startup_hold = (details.get("asynchronous_execution") or {}).get(
                 "phase"
@@ -241,6 +244,6 @@ def _run_policy_trial(
         end_reason=reason,
         policy_actions_sent=sent,
         startup_hold_actions_sent=startup_holds,
-        gripper_completion="command_only",
+        gripper_completion="held_at_A" if fixed_gripper_m is not None else "command_only",
         hold_confirmed=control.hold_confirmed,
     )

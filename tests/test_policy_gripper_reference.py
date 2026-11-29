@@ -191,3 +191,65 @@ def test_policy_loop_commits_only_after_successful_dispatch(session, outcome):
         assert not sent and control.gripper_reference_state is None
         assert not arm.gripper.commands
     assert predictor.resets == 2
+
+
+@pytest.mark.parametrize("held_before_policy", [True, False])
+def test_fixed_opening_policy_sends_only_joints_after_a(session, held_before_policy, monkeypatch):
+    from test_plugin import valid_action
+
+    robot, arm, control, clock = policy_session(session)
+    arm.gripper.width = 0.0010
+    if held_before_policy:
+        tick(session, True, True, valid_action(0.0, 0.0011))
+        tick(session, False, True)
+        settle(session)
+        arm.gripper.width = 0.0010  # Measured opening differs from the retained command.
+
+    class ArmPredictor(Predictor):
+        def execution_chunk(self, image, state, sequence, **kwargs):
+            assert len(state) == 6
+            self.generation_state, self.generation_sequence = list(state), sequence
+            return np.repeat(np.array(state)[None], 50, axis=0), 0, True
+
+    from lerobot_robot_outcome_piper import robot as robot_module
+
+    original = robot_module.workspace_pose_allowed
+    checked_widths = []
+
+    def workspace_check(current, target, measured_gap, goal_gap, safety, **kwargs):
+        checked_widths.append((measured_gap, goal_gap))
+        return original(current, target, measured_gap, goal_gap, safety, **kwargs)
+
+    monkeypatch.setattr(robot_module, "workspace_pose_allowed", workspace_check)
+    before = list(arm.gripper.commands)
+    rows = []
+    result = run_policy_trial(
+        robot,
+        Input(),
+        control,
+        ArmPredictor(),
+        robot._safety,
+        rows,
+        max_actions=2,
+        max_run_s=1,
+        fixed_gripper_m=0.0011,
+        record_action_chunks=True,
+        clock=clock,
+        sleep=lambda dt: clock.advance(dt),
+    )
+    assert arm.gripper.commands == before
+    assert result["hold_confirmed"] and result["gripper_completion"] == "held_at_A"
+    if held_before_policy:
+        assert len(checked_widths) == 2 and all(
+            np.allclose(pair, (0.001, 0.001)) for pair in checked_widths
+        )
+        assert result["policy_actions_sent"] == 2
+        sent = [row for row in rows if row["phase"] == "policy_sent"]
+        for row in sent:
+            assert row["sdk"]["gripper_commanded"] is False
+            assert [c["name"] for c in row["sdk"]["commands"]] == ["move_j"]
+            assert len(row["prediction"]["selected_target_rad_m"]) == 6
+            assert row["observation"]["gripper.pos"] == pytest.approx(0.0010)
+    else:
+        assert result["policy_actions_sent"] == 0
+        assert any("fixed gripper" in str(r.get("sdk", {}).get("rejection_reason")) for r in rows)

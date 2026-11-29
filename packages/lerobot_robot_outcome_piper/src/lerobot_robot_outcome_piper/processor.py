@@ -52,6 +52,7 @@ class OutcomePiperAction(dict[str, float]):
         "orientation_target",
         "gripper_input",
         "gripper_plan",
+        "fixed_gripper_m",
         "pose_plan",
         "reference_plan",
         "feedback_limit_events",
@@ -67,6 +68,7 @@ class OutcomePiperAction(dict[str, float]):
         self.orientation_target = None
         self.gripper_input = False
         self.gripper_plan = None
+        self.fixed_gripper_m = None
         self.pose_plan = None
         self.reference_plan = None
         self.feedback_limit_events = []

@@ -53,7 +53,16 @@ class AsyncSmolVLAExecutor:
     rtc_num_steps = 10
     rtc_initial_delay = 20
 
-    def __init__(self, predictor, *, request_stride=25, joint_lowpass=True, clock=time.monotonic):
+    def __init__(
+        self,
+        predictor,
+        *,
+        request_stride=25,
+        joint_lowpass=True,
+        clock=time.monotonic,
+        action_dim=7,
+    ):
+        self.action_dim = action_dim
         if type(joint_lowpass) is not bool:
             raise ValueError("joint_lowpass must explicitly select a boolean recipe")
         self.predictor = predictor
@@ -68,7 +77,9 @@ class AsyncSmolVLAExecutor:
             self.worker.close()
         self.worker = None
         self.timeline = RTCTimeline(
-            initial_delay=self.rtc_initial_delay, request_stride=self.n_action_steps
+            initial_delay=self.rtc_initial_delay,
+            request_stride=self.n_action_steps,
+            action_dim=self.action_dim,
         )
         self.origin = self.initial_state = None
         self.generation_state = self.generation_sequence = None
@@ -84,8 +95,8 @@ class AsyncSmolVLAExecutor:
         if not math.isfinite(observed_monotonic_s) or not observed_monotonic_s <= now:
             raise ValueError("invalid asynchronous observation time")
         state = np.asarray(state, dtype=np.float32)
-        if state.shape != (7,) or not np.isfinite(state).all():
-            raise ValueError("asynchronous execution requires finite seven-axis state")
+        if state.shape != (self.action_dim,) or not np.isfinite(state).all():
+            raise ValueError("asynchronous state must match the policy axes and be finite")
         if self.origin is None:
             self.origin = observed_monotonic_s
             self.initial_state = state.copy()
@@ -116,9 +127,12 @@ class AsyncSmolVLAExecutor:
                 if self.joint_lowpass
                 else project_gripper(active.actions, "zero")
             )
-            active.committed_model_actions = self.predictor.encode_execution_actions(
-                active.execution_actions
-            )
+            if self.action_dim == 6 and not self.joint_lowpass:
+                active.committed_model_actions = active.model_actions.copy()
+            else:
+                active.committed_model_actions = self.predictor.encode_execution_actions(
+                    active.execution_actions
+                )
         if self.worker.future is None and self.timeline.needs_request(observation_tick):
             if self.origins and observation_tick <= max(self.origins):
                 raise ValueError("new asynchronous request needs a newer observation")
@@ -143,7 +157,9 @@ class AsyncSmolVLAExecutor:
                 if previous is not None
                 else None,
                 "guided_action_indices": list(range(6)),
-                "gripper_prefix_role": "unguided model goal; live reference is committed by robot",
+                "gripper_prefix_role": "held at A outside policy"
+                if self.action_dim == 6
+                else "unguided model goal; live reference is committed by robot",
             }
             self.origins[observation_tick] = {
                 "state": state.tolist(),
@@ -193,15 +209,17 @@ class AsyncSmolVLAExecutor:
         self.execution_details = {
             **self.execution_details,
             "raw_target_rad_m": raw.tolist(),
-            "gripper_correction_m": float(target[6] - raw[6]),
+            **({"gripper_correction_m": float(target[6] - raw[6])} if self.action_dim == 7 else {}),
             "target_transform": self.target_transform,
             "joint_filter_cutoff_hz": 5.0 if self.joint_lowpass else None,
-            "gripper_projection": "zero",
+            "gripper_projection": "zero" if self.action_dim == 7 else "fixed_at_A",
         }
         return target
 
     @property
     def target_transform(self):
+        if self.action_dim == 6:
+            return "butterworth2_5hz_joints" if self.joint_lowpass else "raw_joints"
         return (
             "butterworth2_5hz_joints_and_gripper_max_zero"
             if self.joint_lowpass

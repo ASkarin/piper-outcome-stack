@@ -26,7 +26,7 @@ def fp32_runtime():
         torch.set_num_threads(previous_threads)
 
 
-def read_reference(path, task, policy_type="smolvla", *, start_ids=None):
+def read_reference(path, task, policy_type="smolvla", *, start_ids=None, action_dim=7):
     with np.load(path, allow_pickle=False) as source:
         tasks = source["tasks"]
         if tasks.ndim != 1 or set(tasks.tolist()) != {task}:
@@ -58,10 +58,12 @@ def read_reference(path, task, policy_type="smolvla", *, start_ids=None):
     images, states = reference["images"], reference["states"]
     if images.shape != (n, 480, 640, 3) or images.dtype != np.uint8 or states.shape != (n, 7):
         raise ValueError("C reference needs aligned 640x480 RGB images and seven-axis states")
-    if reference["expected_absolute_chunks"].shape != (n, 50, 7):
-        raise ValueError("C reference must contain one 50x7 chunk per observation")
+    if reference["expected_absolute_chunks"].shape != (n, 50, action_dim):
+        raise ValueError(
+            "C reference must contain one correctly sized 50-step chunk per observation"
+        )
     if policy_type == "act":
-        if reference["expected_ensemble_targets"].shape != (n, 2, 7):
+        if reference["expected_ensemble_targets"].shape != (n, 2, action_dim):
             raise ValueError("ACT reference requires the two absolute ensemble targets")
         return reference
     for name in ("seeds", "rtc_seeds"):
@@ -69,8 +71,10 @@ def read_reference(path, task, policy_type="smolvla", *, start_ids=None):
         if seeds.shape != (n,) or not np.issubdtype(seeds.dtype, np.integer):
             raise ValueError(f"C reference needs one integer {name} value per observation")
     for name in ("expected_rtc_chunks", "expected_rtc_execution_chunks"):
-        if reference[name].shape != (n, 50, 7):
-            raise ValueError(f"C reference {name} must contain one 50x7 chunk per observation")
+        if reference[name].shape != (n, 50, action_dim):
+            raise ValueError(
+                f"C reference {name} must contain one correctly sized 50-step chunk per observation"
+            )
     return reference
 
 
@@ -89,7 +93,8 @@ def act_reference_outputs(policy, image, state):
 def verify_act_reference(policy, reference, safety):
     checks = []
     for i, (image, state) in enumerate(zip(reference["images"], reference["states"], strict=True)):
-        chunk, targets = act_reference_outputs(policy, image, state)
+        axes = reference["expected_absolute_chunks"].shape[-1]
+        chunk, targets = act_reference_outputs(policy, image, state[:axes])
         error = compare_reference_chunk(chunk, reference["expected_absolute_chunks"][i], i)
         ensemble_error = compare_reference_chunk(
             targets, reference["expected_ensemble_targets"][i], f"{i} TE"
@@ -114,7 +119,9 @@ def verify_rtc_reference(executor, reference, safety):
     checks = []
     for i, (image, state) in enumerate(zip(reference["images"], reference["states"], strict=True)):
         torch.manual_seed(int(reference["seeds"][i]))
-        first = policy.predict_chunk(image, state, gripper_lower_bound="zero")
+        axes = reference["expected_absolute_chunks"].shape[-1]
+        policy_state = state[:axes]
+        first = policy.predict_chunk(image, policy_state, gripper_lower_bound="zero")
         first_error = compare_reference_chunk(
             first.actions, reference["expected_absolute_chunks"][i], i
         )
@@ -123,7 +130,7 @@ def verify_rtc_reference(executor, reference, safety):
         torch.manual_seed(int(reference["rtc_seeds"][i]))
         second = policy.predict_chunk(
             image,
-            state,
+            policy_state,
             previous_model_actions=prefix,
             inference_delay=executor.rtc_initial_delay,
             overlap_steps=len(prefix),
@@ -142,7 +149,7 @@ def verify_rtc_reference(executor, reference, safety):
             bounds = recorded_target_check(previous, target, safety)
             if bounds["status"] == "rejected":
                 rejected.append(dict(step=step, reason=bounds["reason"]))
-            previous = target
+            previous = np.append(target, state[6]) if axes == 6 else target
         checks.append(
             dict(
                 sample=i,

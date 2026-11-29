@@ -77,7 +77,10 @@ class ChunkWorker:
 class ChunkTimeline:
     """Discrete control ticks refer to the observation's original time origin."""
 
-    def __init__(self, *, period=0.02, request_stride=10):
+    def __init__(self, *, period=0.02, request_stride=10, action_dim=7):
+        if action_dim not in (6, 7):
+            raise ValueError("unsupported PiPER action dimension")
+        self.action_dim = action_dim
         if not math.isfinite(period) or period <= 0 or not 1 <= request_stride < 50:
             raise ValueError("invalid chunk timing")
         self.period, self.request_stride = period, request_stride
@@ -95,7 +98,7 @@ class ChunkTimeline:
         if self.pending is not None:
             raise RuntimeError("a chunk is already pending")
         actions = np.asarray(result.actions)
-        if actions.shape != (50, 7) or not np.isfinite(actions).all():
+        if actions.shape != (50, self.action_dim) or not np.isfinite(actions).all():
             raise ValueError("invalid asynchronous action chunk")
         if not math.isfinite(result.inference_seconds) or result.inference_seconds < 0:
             raise ValueError("invalid inference duration")
@@ -150,8 +153,8 @@ class ChunkTimeline:
 class RTCTimeline(ChunkTimeline):
     """Algorithm 1 snapshot and delay history; publication uses actual elapsed ticks."""
 
-    def __init__(self, *, initial_delay, period=0.02, request_stride=25):
-        super().__init__(period=period, request_stride=request_stride)
+    def __init__(self, *, initial_delay, period=0.02, request_stride=25, action_dim=7):
+        super().__init__(period=period, request_stride=request_stride, action_dim=action_dim)
         if not 0 <= initial_delay <= 50 - request_stride:
             raise ValueError("RTC initial delay does not fit the prediction horizon")
         self.delays = deque([initial_delay], maxlen=10)
@@ -190,7 +193,7 @@ class RTCTimeline(ChunkTimeline):
 
     def schedule(self, result):
         with self.lock:
-            if result.model_actions is None or result.model_actions.shape != (50, 7):
+            if result.model_actions is None or result.model_actions.shape != (50, self.action_dim):
                 raise ValueError("RTC result must preserve the normalized action chunk")
             super().schedule(result)
 

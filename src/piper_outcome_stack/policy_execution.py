@@ -9,13 +9,19 @@ from piper_policy import policy_execution as policy_contract
 
 def compare_reference_chunk(chunk, expected, sample):
     chunk, expected = np.asarray(chunk), np.asarray(expected)
-    if chunk.shape != expected.shape or chunk.ndim != 2 or chunk.shape[1] != 7 or not len(chunk):
+    if (
+        chunk.shape != expected.shape
+        or chunk.ndim != 2
+        or chunk.shape[1] not in (6, 7)
+        or not len(chunk)
+    ):
         raise ValueError(f"reference chunk shape differs: sample={sample}")
     delta = np.abs(chunk - expected)
-    joint, grip = float(delta[:, :6].max()), float(delta[:, 6].max())
+    joint = float(delta[:, :6].max())
+    grip = float(delta[:, 6].max()) if delta.shape[1] == 7 else 0.0
     if not (joint < 1e-4 and grip < 1e-5):
         raise ValueError(f"reference mismatch: sample={sample}, joint={joint}, gripper={grip}")
-    return dict(joint_rad=joint, gripper_m=grip)
+    return dict(joint_rad=joint, gripper_m=grip) if delta.shape[1] == 7 else dict(joint_rad=joint)
 
 
 def recorded_target_check(state, target, safety):
@@ -108,6 +114,7 @@ def predict_candidate(
     control=None,
     epoch=None,
     gripper_reference_settings=None,
+    fixed_gripper_m=None,
 ):
     """One observation → absolute chunk → optional TE → checked target; sends nothing."""
     from lerobot_robot_outcome_piper.safety import ACTION_KEYS
@@ -116,9 +123,10 @@ def predict_candidate(
     started = clock()
     check_policy_observation(telemetry, timing, started)
     state = [float(observation[k]) for k in ACTION_KEYS]
+    policy_state = state if fixed_gripper_m is None else state[:6]
     chunk, chunk_index, inferred = predictor.execution_chunk(
         observation[policy_contract.POLICY_CAMERA],
-        state,
+        policy_state,
         telemetry["sequence"],
         observed_monotonic_s=telemetry["observed_monotonic_s"],
     )
@@ -137,6 +145,10 @@ def predict_candidate(
         if inferred:
             recorded_prediction["absolute_action_chunk_rad_m"] = chunk.tolist()
     try:
+        if target.shape != (len(policy_state),):
+            raise ValueError("selected action and policy state dimensions differ")
+        if fixed_gripper_m is not None and gripper_reference_settings is not None:
+            raise ValueError("fixed-opening policy cannot plan gripper movement")
         if gripper_reference_settings is not None:
             recorded_prediction["policy_goal_rad_m"] = target.tolist()
             if control is None or epoch is None:
@@ -190,7 +202,10 @@ def predict_candidate(
             "inference_performed": inferred,
         }
         raise
-    return dict(zip(ACTION_KEYS, map(float, target))), {
+    command = dict(zip(ACTION_KEYS[: len(target)], map(float, target), strict=True))
+    if fixed_gripper_m is not None:
+        command["gripper.pos"] = fixed_gripper_m
+    return command, {
         **recorded_prediction,
         "observation_sequence": telemetry["sequence"],
         "anchor": predictor.generation_state,

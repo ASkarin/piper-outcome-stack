@@ -81,8 +81,16 @@ def prepare_policy(config, selected, directory):
         raise ValueError(f"unknown C policy family: {family}")
     checkpoint = asset(policy.get("checkpoint"), "policy.checkpoint")
     reference = asset((policy.get("reference_inputs") or {}).get(key), f"reference_inputs.{key}")
+    fixed = policy.get("fixed_gripper_m")
+    axes = 6 if fixed is not None else 7
+    if fixed is not None and (
+        type(fixed) not in (int, float)
+        or not math.isclose(fixed, teleop_cfg.work_gripper_m, rel_tol=0, abs_tol=1e-12)
+        or not safety.gripper_lower <= fixed <= safety.gripper_upper
+    ):
+        raise ValueError("fixed gripper must match the configured A work opening")
     recorded = read_reference(
-        reference, selected["task"], family, start_ids=policy.get("start_ids")
+        reference, selected["task"], family, start_ids=policy.get("start_ids"), action_dim=axes
     )
     print(f"正在加载 Push-T {family} FP32 模型并核对录制参考。", flush=True)
     if family == "act":
@@ -94,6 +102,8 @@ def prepare_policy(config, selected, directory):
         predictor = SmolVLAChunkPredictor.from_checkpoint(
             checkpoint, task=selected["task"], vlm_assets=vlm
         )
+    if predictor.action_dim != axes:
+        raise ValueError("checkpoint dimensions do not match the selected gripper mode")
     predictor.model.float()
     predictor.model.config.use_amp = False
     if family == "act":
@@ -105,7 +115,9 @@ def prepare_policy(config, selected, directory):
             "FP32 absolute ACT chunks and consecutive temporal ensemble targets on recorded inputs"
         )
     else:
-        executor = AsyncSmolVLAExecutor(predictor, request_stride=25, joint_lowpass=False)
+        executor = AsyncSmolVLAExecutor(
+            predictor, request_stride=25, joint_lowpass=False, action_dim=axes
+        )
         checks = verify_rtc_reference(executor, recorded, safety)
         scope = "FP32 first chunks, locally rebuilt RTC prefixes and projected targets on recorded inputs"
     if "start_ids" in recorded:
@@ -132,6 +144,8 @@ def prepare_policy(config, selected, directory):
         ),
         safety=asdict(safety),
         gripper_reference=asdict(gripper),
+        policy_action_dim=axes,
+        fixed_gripper_m=teleop_cfg.work_gripper_m if fixed is not None else None,
     )
     return robot_cfg, teleop_cfg, safety, gripper, executor, evidence
 
@@ -222,7 +236,10 @@ def run_segment(robot_cfg, teleop_cfg, safety, gripper, predictor, selected, rep
                         max_run_s=selected["duration_s"],
                         frame_recorder=recorder,
                         record_action_chunks=True,
-                        gripper_reference_settings=gripper,
+                        gripper_reference_settings=gripper
+                        if report.get("fixed_gripper_m") is None
+                        else None,
+                        fixed_gripper_m=report.get("fixed_gripper_m"),
                     )
                 )
             except (Exception, KeyboardInterrupt) as exc:
@@ -264,6 +281,13 @@ def execute(config_path, mode, output):
                 },
                 config=config,
             )
+            if policy.get("fixed_gripper_m") is not None:
+                report["recipe"]["gripper"] = "held_at_A"
+                if family == "smolvla":
+                    report["recipe"].update(
+                        gripper_projection="none",
+                        action_padding="t*initial_noise for 26 structural dimensions",
+                    )
             starts, selected = trial_start(config, mode)
             report["available_start_ids"] = starts
             if selected is None:
