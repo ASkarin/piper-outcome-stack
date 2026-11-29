@@ -368,3 +368,58 @@ def test_logging_after_enqueue_is_carried_into_next_frame_diagnostics():
     assert result["previous_cycle_post_enqueue_log"]["calls"] == 1
     reset()
     assert snapshot() == {}
+
+
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_parallel_payload_completion_never_publishes_a_later_frame_first(
+    tmp_path, monkeypatch, fail_first
+):
+    raw, robot, audit = setup(tmp_path)
+    audit.prepare_episode().result()
+    first_started, second_written, release = threading.Event(), threading.Event(), threading.Event()
+    original = np.save
+
+    def save(stream, value, **kw):
+        if Path(stream.name).name == "000000-0.npy":
+            first_started.set()
+            assert release.wait(3)
+            if fail_first:
+                raise OSError("first payload failed")
+        original(stream, value, **kw)
+        if Path(stream.name).name == "000001-0.npy":
+            second_written.set()
+
+    monkeypatch.setattr(np, "save", save)
+    try:
+        audit.add_frame(frame(robot, 0))
+        assert first_started.wait(2)
+        audit.add_frame(frame(robot, 1))
+        assert second_written.wait(2)
+        assert (raw.path / "frames.jsonl").read_text() == ""
+    finally:
+        release.set()
+    if fail_first:
+        with pytest.raises(OSError, match="first payload failed"):
+            audit.save_episode()
+        with pytest.raises(OSError):
+            raw.finalize()
+        with pytest.raises(OSError):
+            audit.close(failure={"error": "first payload failed"})
+        raw.finish_capture(False)
+        assert (
+            json.loads(next(raw.root.glob("attempts/*/result.json")).read_text())["status"]
+            == "failed"
+        )
+        assert '"event": "frame_written"' not in (audit.path / "events.jsonl").read_text()
+    else:
+        audit.save_episode()
+        close(raw, audit)
+        rows = [
+            json.loads(line)
+            for line in next(raw.root.glob("attempts/*/frames.jsonl")).read_text().splitlines()
+        ]
+        events = [
+            json.loads(line) for line in (audit.path / "events.jsonl").read_text().splitlines()
+        ]
+        assert [r["frame_index"] for r in rows] == [0, 1]
+        assert [r["frame_index"] for r in events if r["event"] == "frame_written"] == [0, 1]

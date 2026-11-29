@@ -18,9 +18,9 @@ import numpy as np
 from .raw_io import write_json
 
 
-# At 50 Hz, 32 frames buffer 640 ms of disk latency (~28 MiB for 640x480 RGB).
-# Keep room for per-frame telemetry jobs on the same ordered worker.
-MAX_PENDING_FRAMES = 32
+# 1.28 s at 50 Hz, about 56 MiB for the current RGB stream. Metadata stays ordered.
+MAX_PENDING_FRAMES = 64
+PAYLOAD_WORKERS = 4
 MAX_PENDING_JOBS = 4 * MAX_PENDING_FRAMES
 
 
@@ -65,13 +65,21 @@ class RawFrames:
             for p in self.root.glob("attempts/*/result.json")
         )
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="xbox-raw-writer")
+        self.payload_pool = ThreadPoolExecutor(
+            max_workers=PAYLOAD_WORKERS, thread_name_prefix="xbox-payload"
+        )
         self.pending = deque()
         self._queue_lock = threading.RLock()
         self._writer_error = None
         self._queue_error = None
         self._closed = False
         self.preparation = None
-        # Start the one worker before any hardware connection.
+        # Create the payload threads before a control tick has to enqueue its first camera frame.
+        ready = threading.Event()
+        warmups = [self.payload_pool.submit(ready.wait) for _ in range(PAYLOAD_WORKERS)]
+        ready.set()
+        for future in warmups:
+            future.result()
         self.pool.submit(lambda: None).result()
         self.path = self.stream = None
         self.frames = 0
@@ -86,7 +94,7 @@ class RawFrames:
             while self.pending and self.pending[0][0].done():
                 self.pending.popleft()[0].result()
 
-    def submit_io(self, fn, *args, frame=False):
+    def submit_io(self, fn, *args, frame=False, payload=None):
         """Never wait for disk capacity on the caller/control thread."""
         with self._queue_lock:
             self.check_writer()
@@ -103,12 +111,17 @@ class RawFrames:
                 self._queue_error = error
                 raise error
 
+            # Reserve queue capacity before issuing any writes for this frame.
+            payload_future = self.payload_pool.submit(payload) if payload is not None else None
+
             def run():
                 try:
                     with self._queue_lock:
                         error = self._writer_error
                     if error is not None:
                         raise error
+                    if payload_future is not None:
+                        return fn(payload_future.result(), *args)
                     return fn(*args)
                 except BaseException as exc:
                     with self._queue_lock:
@@ -179,8 +192,9 @@ class RawFrames:
         path, index = self.path, self.frames
         enqueued = time.monotonic()
 
-        def store():
+        def write_payload():
             started, cpu = time.monotonic(), time.thread_time()
+            fsync_s = 0.0
             for name, value in depth.items():
                 with (self.root / name).open("xb") as stream:
                     np.savez(stream, depth=value)  # Uncompressed, same existing format.
@@ -188,7 +202,14 @@ class RawFrames:
                 with (path / name).open("xb") as stream:
                     np.save(stream, value, allow_pickle=False)
                     stream.flush()
+                    syncing = time.monotonic()
                     os.fsync(stream.fileno())
+                    fsync_s += time.monotonic() - syncing
+            return started, time.monotonic(), time.thread_time() - cpu, fsync_s
+
+        def commit(timing):
+            started, durable, payload_cpu_s, fsync_s = timing
+            committing, cpu = time.monotonic(), time.thread_time()
             self.stream.write(
                 json.dumps(dict(frame_index=index, values=values, files=files), allow_nan=False)
                 + "\n"
@@ -202,12 +223,15 @@ class RawFrames:
                     attempt=row["attempt"],
                     queue_wait_s=started - enqueued,
                     write_wall_s=time.monotonic() - started,
-                    write_thread_cpu_s=time.thread_time() - cpu,
+                    write_thread_cpu_s=payload_cpu_s + time.thread_time() - cpu,
+                    payload_write_s=durable - started,
+                    payload_fsync_s=fsync_s,
+                    ordered_commit_wait_s=committing - durable,
                     completed_monotonic_s=time.monotonic(),
                     semantics="frame payload written; existing NPY fsync completed; episode not sealed",
                 )
 
-        self.submit_io(store, frame=True)
+        self.submit_io(commit, frame=True, payload=write_payload)
         self.frames += 1
 
     def _close_attempt(self, status):
@@ -245,8 +269,7 @@ class RawFrames:
             self.submit_io(self._close_attempt, "interrupted").result()
         except BaseException as exc:
             # Called from the save worker or after hardware disconnect, never a control tick.
-            self.pool.shutdown(wait=True)
-            self._closed = True
+            self._shutdown()
             if self.stream is not None and not self.stream.closed:
                 self.stream.close()
             if self.path is not None:
@@ -256,12 +279,17 @@ class RawFrames:
                 )
             raise
 
+    def _shutdown(self):
+        with self._queue_lock:
+            self._closed = True
+        self.pool.shutdown(wait=True)
+        self.payload_pool.shutdown(wait=True)
+
     def close(self):
         try:
             self.flush_io()
         finally:
-            self.pool.shutdown(wait=True)
-            self._closed = True
+            self._shutdown()
 
     def finish_capture(self, success):
         try:
@@ -269,8 +297,7 @@ class RawFrames:
                 self.flush_io()
             write_json(self.root / "capture.json", {"status": "closed" if success else "failed"})
         finally:
-            self.pool.shutdown(wait=True)
-            self._closed = True
+            self._shutdown()
 
 
 def convert(raw_root, output, repo_id):
