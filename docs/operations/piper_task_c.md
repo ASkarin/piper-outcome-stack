@@ -18,7 +18,7 @@
 
 采集使用活动 operator profile 中的 `record_c_config`。D435 彩色流和状态/实际下发动作保留，阶段 C 部署配置关闭深度流和深度导出。默认控制/Dataset 50 Hz，彩色流 640×480 / 60 fps。记录文件位于各自根目录的 `task-c/train/` 或 `task-c/development/`。终端打印的 Session 是含 config.json 的会话目录。
 
-本场景新采集的工具点离桌下限为 10 mm。`task_c.recording_safety_path` 指向采集专用配置，两种采集用途都把它保存为会话里的 `safety.json`。策略检查与试推读取模型配置中的 `robot.safety_path`，本场景执行下限为 8 mm。
+本场景新采集的工具点离桌下限为 10 mm。`task_c.recording_safety_path` 指向采集专用配置，两种采集用途都把它保存为会话里的 `safety.json`。控制机活动 profile 的 `c_execution_safety_path` 为 original、ACT、flat 的检查与试推指定同一份执行配置，本场景执行下限为 7 mm。每轮报告保存实际加载的路径与数值。
 
 控制机上的新 C 会话使用活动 profile 的 `record_c_storage` 暂存原始数据。当前为内置 NVMe 上的 `~/piper-data-staging/raw/xbox-50hz/task-c/`。启动时核对实际存储卷 UUID 并显示剩余空间。转换仍从该次会话 `config.json` 记录的原始目录读取，将 LeRobot Dataset 写到外置盘的 `piper-data/datasets/xbox-50hz/task-c/`。
 

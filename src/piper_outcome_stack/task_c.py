@@ -253,6 +253,7 @@ def main(argv=None):
         command = commands.add_parser(mode)
         command.add_argument("--config", type=Path, required=True)
         command.add_argument("--output", type=Path, required=True)
+        command.add_argument("--safety-path", type=Path)
     manifest = commands.add_parser("manifest")
     manifest.add_argument("--session", type=Path, action="append", required=True)
     manifest.add_argument("--output", type=Path, required=True)
@@ -265,7 +266,7 @@ def main(argv=None):
     else:
         from .task_c_execution import execute
 
-        result = execute(args.config, args.mode, args.output)
+        result = execute(args.config, args.mode, args.output, safety_path=args.safety_path)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 

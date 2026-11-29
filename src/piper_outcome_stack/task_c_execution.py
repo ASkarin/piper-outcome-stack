@@ -249,7 +249,7 @@ def run_segment(robot_cfg, teleop_cfg, safety, gripper, predictor, selected, rep
                 raise
 
 
-def execute(config_path, mode, output):
+def execute(config_path, mode, output, *, safety_path=None):
     if mode not in ("check", "run"):
         raise ValueError("C execution requires check or run")
     config_path, output = Path(config_path), Path(output)
@@ -271,6 +271,8 @@ def execute(config_path, mode, output):
         try:
             runtime.enter_context(fp32_runtime())
             config = json.loads(config_path.read_text())
+            if safety_path is not None:
+                config["robot"]["safety_path"] = str(Path(safety_path).resolve(strict=True))
             policy = config.get("policy") or {}
             family = policy.get("type", "smolvla")
             report.update(

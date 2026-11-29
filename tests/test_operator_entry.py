@@ -365,3 +365,25 @@ def test_c_model_selector_binds_only_the_requested_candidate(tmp_path, monkeypat
     with pytest.raises(SystemExit):
         op.main(["--profile", str(path), "c", "check", "flat"])
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("mode", ["check", "run"])
+@pytest.mark.parametrize("variant", ["original", "act", "flat"])
+def test_current_c_trial_safety_reaches_all_named_check_and_run_commands(
+    tmp_path, monkeypatch, mode, variant
+):
+    p = profile(tmp_path)
+    conf = tmp_path / "policy.json"
+    conf.write_text(json.dumps({"policy": {"variant": variant}}))
+    p.update(
+        record_c_config=str(conf),
+        c_policy_configs={variant: str(conf)},
+        c_execution_safety_path=str(tmp_path / "test-7mm.json"),
+    )
+    calls = []
+    monkeypatch.setattr(provenance, "capture", lambda *args: None)
+    monkeypatch.setattr(op, "logged", lambda cmd, run: calls.append(cmd) or 0)
+    monkeypatch.setattr(op.subprocess, "call", lambda cmd: calls.append(cmd) or 0)
+    assert op.execute(NS(command="c", mode=mode, model=variant), p) == 0
+    assert calls[0][calls[0].index("--config") + 1] == str(conf)
+    assert calls[0][calls[0].index("--safety-path") + 1] == p["c_execution_safety_path"]

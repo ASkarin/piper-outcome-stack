@@ -451,3 +451,31 @@ def test_fixed_opening_trial_confirms_even_a_single_verified_start(c_config, mon
     assert starts == ["start-01"] and selection["position"] == "start-01"
     monkeypatch.setattr("builtins.input", lambda prompt: "q")
     assert execution.trial_start(c_config, "run") == (["start-01"], None)
+
+
+@pytest.mark.parametrize("mode", ["check", "run"])
+def test_c_trial_uses_selected_safety_without_mutating_the_capture_or_checkpoint(
+    c_config, tmp_path, monkeypatch, mode
+):
+    base = tmp_path / "deployed.json"
+    old = tmp_path / "original-safety.json"
+    chosen = tmp_path / "test-safety.json"
+    chosen.write_text(json.dumps({"workspace_lower_m": [0.05, -0.46, 0.007]}))
+    c_config["robot"]["safety_path"] = str(old)
+    c_config["task_c"]["recording_safety_path"] = "capture-10mm.json"
+    base.write_text(json.dumps(c_config))
+    prepare_stub(monkeypatch)
+    stub = execution.prepare_policy
+
+    def inspect(cfg, *args):
+        assert cfg["robot"]["safety_path"] == str(chosen)
+        return stub(cfg, *args)
+
+    monkeypatch.setattr(execution, "prepare_policy", inspect)
+    monkeypatch.setattr(execution, "run_segment", lambda *args: None)
+    report = tmp_path / "trial.json"
+    execution.execute(base, mode, report, safety_path=chosen)
+    effective = json.loads(report.read_text())["config"]
+    assert effective["robot"]["safety_path"] == str(chosen)
+    assert effective["task_c"]["recording_safety_path"] == "capture-10mm.json"
+    assert json.loads(base.read_text())["robot"]["safety_path"] == str(old)

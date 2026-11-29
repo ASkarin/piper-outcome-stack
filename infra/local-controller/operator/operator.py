@@ -158,6 +158,8 @@ def execute(args, profile):
             "--output",
             str(output),
         ]
+        if "c_execution_safety_path" in profile:
+            command += ["--safety-path", profile["c_execution_safety_path"]]
         if args.mode == "check":
             return subprocess.call(command)
         from provenance import capture
