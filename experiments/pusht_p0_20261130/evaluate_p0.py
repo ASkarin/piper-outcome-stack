@@ -118,10 +118,11 @@ def evaluate_checkpoint(
             ix_i = int(ix)
             pos = slot[ix_i]
             dev_preds.append(predict_raw(imgs[pos], states7[pos], 42 + ix_i))
-            item = dev_view[ix_i]
-            dev_gt.append(item["action"].numpy())
-            dev_pad.append(item["action_is_pad"].numpy())
             ep = int(np.searchsorted(dev_view.ends, ix_i, side="right"))
+            end = dev_view.ends[ep]
+            fut = np.arange(ix_i, ix_i + dev_view.chunk_size)
+            dev_gt.append(dev_view.actions[np.minimum(fut, end - 1)])
+            dev_pad.append(fut >= end)
             prov = dev_view.lineage[ep]
             dev_layouts.append(prov["layout"])
             dev_demos.append(f"{prov['source_session']}/{prov['source_episode']}")
