@@ -90,7 +90,15 @@ def act_reference_outputs(policy, image, state):
     return first, np.stack(targets)
 
 
-def verify_act_reference(policy, reference, safety):
+def _expand_target(target, fixed_wrist_rad):
+    if fixed_wrist_rad is None:
+        return target
+    return np.concatenate(
+        [np.asarray(target, dtype=np.float64), np.asarray(fixed_wrist_rad, dtype=np.float64)]
+    )
+
+
+def verify_act_reference(policy, reference, safety, *, fixed_wrist_rad=None):
     checks = []
     for i, (image, state) in enumerate(zip(reference["images"], reference["states"], strict=True)):
         axes = reference["expected_absolute_chunks"].shape[-1]
@@ -99,7 +107,10 @@ def verify_act_reference(policy, reference, safety):
         ensemble_error = compare_reference_chunk(
             targets, reference["expected_ensemble_targets"][i], f"{i} TE"
         )
-        bounds = [recorded_target_check(state, target, safety) for target in targets]
+        bounds = [
+            recorded_target_check(state, _expand_target(target, fixed_wrist_rad), safety)
+            for target in targets
+        ]
         checks.append(
             dict(
                 sample=i,
@@ -113,7 +124,7 @@ def verify_act_reference(policy, reference, safety):
     return checks
 
 
-def verify_rtc_reference(executor, reference, safety):
+def verify_rtc_reference(executor, reference, safety, *, fixed_wrist_rad=None):
     """Rebuild each prefix from this machine's first prediction exactly as in the reference."""
     policy = executor.predictor
     checks = []
@@ -126,7 +137,12 @@ def verify_rtc_reference(executor, reference, safety):
             first.actions, reference["expected_absolute_chunks"][i], i
         )
 
-        prefix = first.committed_model_actions[executor.n_action_steps :].copy()
+        if getattr(policy, "is_relative_action", False):
+            prefix = policy.encode_execution_actions(
+                first.execution_actions[executor.n_action_steps :], anchor_state=policy_state
+            )
+        else:
+            prefix = first.committed_model_actions[executor.n_action_steps :].copy()
         torch.manual_seed(int(reference["rtc_seeds"][i]))
         second = policy.predict_chunk(
             image,
@@ -146,15 +162,18 @@ def verify_rtc_reference(executor, reference, safety):
         rejected = []
         previous = state
         for step, target in enumerate(execution):
-            bounds = recorded_target_check(previous, target, safety)
+            expanded = _expand_target(target, fixed_wrist_rad)
+            bounds = recorded_target_check(previous, expanded, safety)
             if bounds["status"] == "rejected":
                 rejected.append(dict(step=step, reason=bounds["reason"]))
-            previous = np.append(target, state[6]) if axes == 6 else target
+            previous = np.append(expanded, state[6]) if axes in (3, 6) else expanded
         checks.append(
             dict(
                 sample=i,
                 **first_error,
-                recorded_target_check=recorded_target_check(state, first.actions[0], safety),
+                recorded_target_check=recorded_target_check(
+                    state, _expand_target(first.actions[0], fixed_wrist_rad), safety
+                ),
                 rtc_prefix_steps=len(prefix),
                 rtc_error=rtc_error,
                 rtc_execution_error=execution_error,

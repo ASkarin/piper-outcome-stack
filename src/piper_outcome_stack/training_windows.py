@@ -40,6 +40,105 @@ def demonstration_weights(starts, ends, lineage, expected_demos, expected_cells)
     return weights, cells_summary
 
 
+def pusht_clean_tail_weights(
+    raw,
+    expected_demos,
+    expected_cells,
+    *,
+    middle_tail_frames=49,
+    middle_tail_min_motion_deg=0.5,
+    motion_horizon=10,
+    final_withdrawal_boost=2.5,
+    final_tail_min_motion_deg=0.2,
+    final_still_weight=0.25,
+):
+    """Balance cells/demos while removing slow middle-pause tails and boosting final withdrawal."""
+    demo_segments = defaultdict(list)
+    cells = defaultdict(set)
+    for seg_idx, (start, end, source) in enumerate(
+        zip(raw.starts, raw.ends, raw.lineage, strict=True)
+    ):
+        demo = (source["source_session"], source["source_episode"])
+        cell = (source["task"], source["layout"])
+        demo_segments[demo].append((seg_idx, start, end))
+        cells[cell].add(demo)
+    require(
+        len(demo_segments) == expected_demos and len(cells) == expected_cells,
+        f"window demo/cell coverage differs: {len(demo_segments)}/{len(cells)}",
+    )
+    active_axes = min(3, raw.actions.shape[1])
+    states_deg = np.degrees(raw.states[:, :active_axes].astype(np.float64))
+    actions_deg = np.degrees(raw.actions[:, :active_axes].astype(np.float64))
+    multipliers = np.ones(len(raw), dtype=np.float64)
+    stats = {
+        "middle_segments": 0,
+        "final_segments": 0,
+        "dropped_middle_pause_tail_frames": 0,
+        "boosted_final_active_frames": 0,
+        "downweighted_final_still_tail_frames": 0,
+        "fallback_demos": 0,
+    }
+    for demo, segs in demo_segments.items():
+        last_pos = len(segs) - 1
+        for pos, (_, start, end) in enumerate(segs):
+            is_final = pos == last_pos
+            if is_final:
+                stats["final_segments"] += 1
+            else:
+                stats["middle_segments"] += 1
+            for i in range(start, end):
+                rem = end - i
+                hi = min(end, i + motion_horizon)
+                disp = float(np.abs(actions_deg[i:hi] - states_deg[i : i + 1]).max())
+                if not is_final:
+                    if rem <= middle_tail_frames and disp < middle_tail_min_motion_deg:
+                        multipliers[i] = 0.0
+                        stats["dropped_middle_pause_tail_frames"] += 1
+                else:
+                    if rem <= middle_tail_frames and disp < final_tail_min_motion_deg:
+                        multipliers[i] = float(final_still_weight)
+                        stats["downweighted_final_still_tail_frames"] += 1
+                    elif disp >= final_tail_min_motion_deg:
+                        multipliers[i] = float(final_withdrawal_boost)
+                        stats["boosted_final_active_frames"] += 1
+    weights = torch.zeros(len(raw), dtype=torch.float64)
+    for demos in cells.values():
+        demo_mass = 1.0 / (len(cells) * len(demos))
+        for demo in demos:
+            indices = [i for _, start, end in demo_segments[demo] for i in range(start, end)]
+            local = multipliers[indices]
+            total = float(local.sum())
+            if total <= 0:
+                local = np.ones(len(indices), dtype=np.float64)
+                total = float(len(indices))
+                stats["fallback_demos"] += 1
+            weights[indices] = torch.from_numpy((local / total) * demo_mass)
+    require(
+        bool((weights >= 0).all())
+        and int((weights > 0).sum()) > 0
+        and abs(float(weights.sum()) - 1.0) < 1e-10,
+        "clean-tail sampling mass does not sum to one",
+    )
+    cells_summary = [
+        dict(task=task, layout=layout, demos=len(demos), probability=1 / len(cells))
+        for (task, layout), demos in sorted(cells.items())
+    ]
+    return weights, dict(
+        cells=cells_summary,
+        nonzero_anchors=int((weights > 0).sum()),
+        total_anchors=len(raw),
+        parameters=dict(
+            middle_tail_frames=middle_tail_frames,
+            middle_tail_min_motion_deg=middle_tail_min_motion_deg,
+            motion_horizon=motion_horizon,
+            final_withdrawal_boost=final_withdrawal_boost,
+            final_tail_min_motion_deg=final_tail_min_motion_deg,
+            final_still_weight=final_still_weight,
+        ),
+        **stats,
+    )
+
+
 class CompleteWindows(Dataset):
     def __init__(self, base, expected_demos, expected_cells=8):
         self.base = base

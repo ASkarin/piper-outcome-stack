@@ -146,7 +146,7 @@ class ACTChunkPredictor:
         from lerobot.policies.act.modeling_act import ACTPolicy
 
         axes = cfg.action_feature.shape[0]
-        if cfg.type == "act" and axes == 6:
+        if cfg.type == "act" and axes in (3, 6):
             policy_class = ACTPolicy
         elif isinstance(cfg, PositiveACTConfig) and axes == 7:
             policy_class = PositiveACTPolicy

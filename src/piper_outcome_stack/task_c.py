@@ -36,6 +36,36 @@ ACT_EXECUTION_RECIPE = {
 }
 
 
+def act_execution_settings(policy):
+    """Resolve explicit or default ACT cadence and temporal-ensemble settings."""
+    policy = policy or {}
+    steps = policy.get("n_action_steps", ACT_EXECUTION_RECIPE["n_action_steps"])
+    if "temporal_ensemble_coeff" in policy:
+        coeff = policy["temporal_ensemble_coeff"]
+    else:
+        coeff = ACT_EXECUTION_RECIPE["temporal_ensemble_coeff"]
+    if type(steps) is not int or not 1 <= steps <= ACT_EXECUTION_RECIPE["chunk_size"]:
+        raise ValueError("C ACT n_action_steps must be an integer within 1..50")
+    if coeff is not None and (type(coeff) not in (int, float) or not math.isfinite(coeff)):
+        raise ValueError("C ACT temporal_ensemble_coeff must be null or a finite number")
+    return steps, (None if coeff is None else float(coeff))
+
+
+def smolvla_rtc_settings(policy):
+    """Resolve explicit or default SmolVLA RTC cadence, denoising steps and initial delay."""
+    policy = policy or {}
+    stride = policy.get("request_stride", EXECUTION_RECIPE["request_stride"])
+    steps = policy.get("denoising_steps", EXECUTION_RECIPE["denoising_steps"])
+    delay = policy.get("initial_delay_ticks", EXECUTION_RECIPE["initial_delay_ticks"])
+    if type(stride) is not int or not 1 <= stride < 50:
+        raise ValueError("C SmolVLA request_stride must be an integer within 1..49")
+    if steps not in (5, 10):
+        raise ValueError("C SmolVLA denoising_steps must be 5 or 10")
+    if type(delay) is not int or not 0 <= delay <= 50 - stride:
+        raise ValueError("C SmolVLA initial_delay_ticks must fit within 50 - request_stride")
+    return stride, steps, delay
+
+
 def text_field(value, name):
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"C configuration requires {name}")

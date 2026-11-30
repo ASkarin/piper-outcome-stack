@@ -34,18 +34,21 @@ def validate_task(spec, task):
     return task
 
 
-def make_views(spec):
+def make_views(spec, *, image_transform=None):
     contract = spec.get("input_contract", {})
     action_dim = contract.get("action_dim", 7)
-    if action_dim not in (6, 7) or contract.get("state_dim", 7) != action_dim:
-        raise ValueError("PiPER training requires matching six- or seven-axis state and action")
+    if action_dim not in (3, 6, 7) or contract.get("state_dim", 7) != action_dim:
+        raise ValueError("PiPER training requires matching three-, six-, or seven-axis state and action")
     train = RetainedDataset(
-        spec["train_sources"], repo_id="local/smolvla-retained-train", arm_only=action_dim == 6
+        spec["train_sources"],
+        repo_id="local/smolvla-retained-train",
+        action_dim=action_dim,
+        image_transform=image_transform,
     )
     development = RetainedDataset(
         spec["development_sources"],
         repo_id="local/smolvla-retained-development",
-        arm_only=action_dim == 6,
+        action_dim=action_dim,
     )
     require_disjoint_sessions(train, development)
     for view in (train, development):
@@ -85,13 +88,17 @@ def view_report(train, development, spec):
 def parameter_report(model):
     groups = {}
     for name, value in model.named_parameters():
-        key = (
-            "vlm"
-            if ".vlm." in name
-            else "action_expert"
-            if ".lm_expert." in name
-            else "projections"
-        )
+        if ".vlm." in name:
+            if "vision_model" in name:
+                key = "vlm.vision_model"
+            elif "connector" in name:
+                key = "vlm.connector"
+            else:
+                key = "vlm.text_model"
+        elif ".lm_expert." in name:
+            key = "action_expert"
+        else:
+            key = "projections"
         entry = groups.setdefault(key, {"total": 0, "trainable": 0})
         entry["total"] += value.numel()
         entry["trainable"] += value.numel() if value.requires_grad else 0
@@ -107,6 +114,7 @@ def configured_policy(spec):
         spec["source_checkpoint"],
         spec["vlm_assets"],
         action_dim=spec["input_contract"].get("action_dim", 7),
+        unfreeze_vision=bool(spec.get("optimization", {}).get("unfreeze_vision", False)),
     )
     cfg.optimizer_lr = spec["optimization"]["learning_rate"]
     cfg.scheduler_warmup_steps = spec["optimization"]["warmup_steps"]

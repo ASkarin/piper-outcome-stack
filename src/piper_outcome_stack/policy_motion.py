@@ -90,6 +90,7 @@ def _run_policy_trial(
     candidate_fn=None,
     gripper_reference_settings=None,
     fixed_gripper_m=None,
+    fixed_wrist_rad=None,
     clock=time.monotonic,
     sleep=time.sleep,
 ):
@@ -187,6 +188,7 @@ def _run_policy_trial(
                     epoch=epoch,
                     gripper_reference_settings=gripper_reference_settings,
                     **({"fixed_gripper_m": fixed_gripper_m} if fixed_gripper_m is not None else {}),
+                    **({"fixed_wrist_rad": fixed_wrist_rad} if fixed_wrist_rad is not None else {}),
                 )
             except ValueError as exc:
                 row.update(phase="candidate_rejected", error=str(exc))

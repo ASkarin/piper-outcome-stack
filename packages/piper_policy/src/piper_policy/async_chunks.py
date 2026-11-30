@@ -78,7 +78,7 @@ class ChunkTimeline:
     """Discrete control ticks refer to the observation's original time origin."""
 
     def __init__(self, *, period=0.02, request_stride=10, action_dim=7):
-        if action_dim not in (6, 7):
+        if action_dim not in (3, 6, 7):
             raise ValueError("unsupported PiPER action dimension")
         self.action_dim = action_dim
         if not math.isfinite(period) or period <= 0 or not 1 <= request_stride < 50:

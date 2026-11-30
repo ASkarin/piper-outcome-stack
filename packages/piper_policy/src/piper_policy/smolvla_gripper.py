@@ -44,8 +44,20 @@ class SqrtGripperStep(ProcessorStep):
         return {"decode": self.decode}
 
 
-def make_processors(config, training, encoding, *, joint_state_std_floor_rad=None):
+def make_processors(
+    config,
+    training,
+    encoding,
+    *,
+    joint_state_std_floor_rad=None,
+    relative_stats=None,
+):
     from lerobot.policies.smolvla.processor_smolvla import make_smolvla_pre_post_processors
+    from lerobot.processor.normalize_processor import NormalizerProcessorStep
+    from lerobot.processor.relative_action_processor import (
+        AbsoluteActionsProcessorStep,
+        RelativeActionsProcessorStep,
+    )
 
     stats = deepcopy(training.meta.stats)
     apply_joint_state_std_floor(stats, joint_state_std_floor_rad)
@@ -55,10 +67,27 @@ def make_processors(config, training, encoding, *, joint_state_std_floor_rad=Non
             raise ValueError("sqrt gripper requires finite, nonnegative training openings")
         encoded[:, 6] = np.sqrt(encoded[:, 6])
         stats["action"] = numeric_stats(encoded)
+    elif encoding == "relative":
+        if relative_stats is None:
+            raise ValueError("relative SmolVLA encoding requires explicit train-only relative_stats")
+        stats["action"] = {key: np.asarray(value) for key, value in relative_stats.items()}
     elif encoding != "absolute":
         raise ValueError(f"unsupported action encoding: {encoding}")
     pre, post = make_smolvla_pre_post_processors(config, dataset_stats=stats)
     if encoding == "sqrt_gripper":
         pre.steps.insert(0, SqrtGripperStep())
         post.steps.append(SqrtGripperStep(decode=True))
+    elif encoding == "relative":
+        axes = config.action_feature.shape[0]
+        names = ([f"joint_{i}.pos" for i in range(1, 7)] + ["gripper.pos"])[:axes]
+        relative = RelativeActionsProcessorStep(
+            enabled=True,
+            exclude_joints=[],
+            action_names=names,
+        )
+        index = next(
+            i for i, step in enumerate(pre.steps) if isinstance(step, NormalizerProcessorStep)
+        )
+        pre.steps.insert(index, relative)
+        post.steps.insert(1, AbsoluteActionsProcessorStep(enabled=True, relative_step=relative))
     return pre, post

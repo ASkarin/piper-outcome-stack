@@ -1,0 +1,297 @@
+from types import SimpleNamespace as NS
+
+import numpy as np
+import pytest
+import torch
+
+from piper_outcome_stack import policy_execution as live_exec
+from piper_outcome_stack import task_c, task_c_reference
+from piper_outcome_stack.training_windows import pusht_clean_tail_weights
+from piper_policy.async_chunks import ActionChunk
+from piper_policy.execution_constraints import project_gripper
+from piper_policy.smolvla import SmolVLAChunkPredictor, configure_vision_unfreeze
+from piper_policy.smolvla_execution import AsyncSmolVLAExecutor
+from piper_policy.statistics import apply_joint_state_std_floor, numeric_stats
+
+
+def test_act_and_smolvla_execution_setting_overrides():
+    assert task_c.act_execution_settings({}) == (1, 0.01)
+    assert task_c.act_execution_settings({"n_action_steps": 10, "temporal_ensemble_coeff": None}) == (
+        10,
+        None,
+    )
+    assert task_c.act_execution_settings({"n_action_steps": 1, "temporal_ensemble_coeff": -0.15}) == (
+        1,
+        -0.15,
+    )
+    with pytest.raises(ValueError):
+        task_c.act_execution_settings({"n_action_steps": 0})
+    with pytest.raises(ValueError):
+        task_c.act_execution_settings({"temporal_ensemble_coeff": float("nan")})
+
+    assert task_c.smolvla_rtc_settings({}) == (25, 10, 20)
+    assert task_c.smolvla_rtc_settings(
+        {"request_stride": 15, "denoising_steps": 5, "initial_delay_ticks": 12}
+    ) == (15, 5, 12)
+    with pytest.raises(ValueError):
+        task_c.smolvla_rtc_settings({"denoising_steps": 7})
+    with pytest.raises(ValueError):
+        task_c.smolvla_rtc_settings({"request_stride": 40, "initial_delay_ticks": 20})
+
+
+def test_three_axis_statistics_and_project_gripper():
+    data = np.array([[0.1, 0.2, -0.3], [0.2, 0.4, -0.1]], dtype=np.float32)
+    st = numeric_stats(data)
+    assert st["mean"].shape == (3,)
+    stats = {"observation.state": {"std": np.array([0.5, 0.0001, 0.0002], dtype=np.float32)}}
+    apply_joint_state_std_floor(stats, 0.002)
+    assert np.allclose(stats["observation.state"]["std"], [0.5, 0.002, 0.002])
+    out = project_gripper(np.array([[0.1, -0.2, 0.3]], dtype=np.float32), "zero")
+    assert out.shape == (1, 3) and np.allclose(out, [[0.1, -0.2, 0.3]])
+
+
+def test_pusht_clean_tail_weights_drops_middle_pause_and_boosts_final():
+    # One cell, two demos; each demo has 1 middle segment (60 frames) and 1 final segment (60 frames).
+    starts, ends, lineage = [], [], []
+    states, actions = [], []
+    offset = 0
+    for ep in range(2):
+        # Middle segment: first 30 frames move 1 deg/step, last 30 frames are stationary pause tail.
+        s_mid = np.zeros((60, 3), dtype=np.float32)
+        a_mid = np.zeros((60, 3), dtype=np.float32)
+        for i in range(30):
+            s_mid[i, 0] = np.radians(i * 0.5)
+            a_mid[i, 0] = np.radians((i + 1) * 0.5)
+        s_mid[30:, 0] = np.radians(15.0)
+        a_mid[30:, 0] = np.radians(15.0)
+        starts.append(offset)
+        offset += 60
+        ends.append(offset)
+        lineage.append(dict(source_session="s1", source_episode=ep, task="push", layout="start-01"))
+        states.append(s_mid)
+        actions.append(a_mid)
+
+        # Final segment: first 40 frames withdraw actively, last 20 frames sit still at top.
+        s_fin = np.zeros((60, 3), dtype=np.float32)
+        a_fin = np.zeros((60, 3), dtype=np.float32)
+        for i in range(40):
+            s_fin[i, 1] = np.radians(i * 1.0)
+            a_fin[i, 1] = np.radians((i + 1) * 1.0)
+        s_fin[40:, 1] = np.radians(40.0)
+        a_fin[40:, 1] = np.radians(40.0)
+        starts.append(offset)
+        offset += 60
+        ends.append(offset)
+        lineage.append(dict(source_session="s1", source_episode=ep, task="push", layout="start-01"))
+        states.append(s_fin)
+        actions.append(a_fin)
+
+    raw_obj = type("Raw", (), {"__len__": lambda self: len(self.actions)})()
+    raw_obj.starts, raw_obj.ends, raw_obj.lineage = starts, ends, lineage
+    raw_obj.states, raw_obj.actions = np.concatenate(states), np.concatenate(actions)
+
+    weights, summary = pusht_clean_tail_weights(raw_obj, expected_demos=2, expected_cells=1)
+    assert abs(float(weights.sum()) - 1.0) < 1e-10
+    # Demo 0 middle pause tail (indices 30..59) must be dropped to 0.
+    assert float(weights[30:60].sum()) == 0.0
+    # Demo 0 final active withdrawal (indices 60..99) must have >2x per-frame weight vs middle active.
+    assert float(weights[65]) > 2.0 * float(weights[5])
+    # Demo 0 final still tail (indices 100..119) downweighted vs active withdrawal.
+    assert 0.0 < float(weights[110]) < float(weights[5])
+    # Each demo gets exact 0.5 probability.
+    assert abs(float(weights[:120].sum()) - 0.5) < 1e-10
+    assert abs(float(weights[120:].sum()) - 0.5) < 1e-10
+    assert summary["dropped_middle_pause_tail_frames"] == 60
+    assert summary["fallback_demos"] == 0
+
+
+def test_predict_candidate_expands_three_joint_target_with_fixed_wrist(monkeypatch):
+    import lerobot_robot_outcome_piper.execution_constraints as ec
+
+    checked_targets = []
+    monkeypatch.setattr(
+        ec,
+        "check_execution_target",
+        lambda state, target, safety, **kw: checked_targets.append((list(state), list(target))),
+    )
+
+    class FakePredictor:
+        generation_sequence = 7
+        generation_state = [0.1, 0.2, -0.3]
+        n_action_steps = 10
+        temporal_ensemble_coeff = None
+        temporal_ensembler = None
+        last_contributors = 1
+
+        def execution_chunk(self, image, state, seq, *, observed_monotonic_s=None):
+            assert len(state) == 3
+            chunk = np.repeat(np.array([[0.11, 0.22, -0.29]], dtype=np.float32), 50, axis=0)
+            return chunk, 0, True
+
+        def select_target(self, chunk, *, chunk_index=0, new_chunk=True):
+            return chunk[chunk_index].copy()
+
+    obs = {
+        "joint_1.pos": 0.1,
+        "joint_2.pos": 0.2,
+        "joint_3.pos": -0.3,
+        "joint_4.pos": -0.04,
+        "joint_5.pos": 0.59,
+        "joint_6.pos": 0.03,
+        "gripper.pos": 0.0011,
+        "d435": np.zeros((480, 640, 3), dtype=np.uint8),
+    }
+    telemetry = {
+        "quality": "checked",
+        "sequence": 7,
+        "oldest_received_monotonic_s": 10.0,
+        "observed_monotonic_s": 10.0,
+    }
+    timing = NS(observation_max_age_s=0.1)
+    wrist = [-0.0379, 0.5904, 0.0299]
+    cmd, details = live_exec.predict_candidate(
+        FakePredictor(),
+        obs,
+        telemetry,
+        timing,
+        NS(),
+        clock=lambda: 10.01,
+        record_action_chunk=True,
+        fixed_gripper_m=0.0011,
+        fixed_wrist_rad=wrist,
+    )
+    assert len(checked_targets) == 1
+    assert len(checked_targets[0][1]) == 6
+    assert np.allclose(checked_targets[0][1][3:], wrist)
+    assert cmd["joint_4.pos"] == pytest.approx(wrist[0])
+    assert cmd["joint_5.pos"] == pytest.approx(wrist[1])
+    assert cmd["joint_6.pos"] == pytest.approx(wrist[2])
+    assert cmd["gripper.pos"] == pytest.approx(0.0011)
+    assert len(details["expanded_arm_target_rad"]) == 6
+
+
+def test_async_smolvla_executor_reanchors_relative_prefix():
+    from lerobot.configs.types import FeatureType, NormalizationMode, PolicyFeature
+    from lerobot.processor.normalize_processor import NormalizerProcessorStep
+    from lerobot.processor.relative_action_processor import RelativeActionsProcessorStep
+
+    rel_step = RelativeActionsProcessorStep(
+        enabled=True, exclude_joints=[], action_names=["joint_1.pos", "joint_2.pos", "joint_3.pos"]
+    )
+    norm_step = NormalizerProcessorStep(
+        features={"action": PolicyFeature(FeatureType.ACTION, (3,))},
+        norm_map={FeatureType.ACTION: NormalizationMode.MEAN_STD},
+        stats={
+            "action": {
+                "mean": np.zeros(3, dtype=np.float32),
+                "std": np.full(3, 0.1, dtype=np.float32),
+            }
+        },
+        device="cpu",
+    )
+
+    seen_prefixes = []
+
+    class FakeRelativePredictor:
+        action_dim = 3
+        model = NS(config=NS(device="cpu"), reset=lambda: None)
+        preprocessor = NS(steps=[rel_step, norm_step])
+        is_relative_action = True
+
+        def configure_rtc(self, *args, **kwargs):
+            pass
+
+        def encode_execution_actions(self, physical, *, anchor_state=None):
+            return SmolVLAChunkPredictor.encode_execution_actions(
+                self, physical, anchor_state=anchor_state
+            )
+
+        def predict_chunk(self, image, state, **kwargs):
+            seen_prefixes.append((state.copy(), kwargs.get("previous_model_actions")))
+            # Return constant absolute target [0.5, 0.6, -0.4]
+            abs_actions = np.repeat(np.array([[0.5, 0.6, -0.4]], dtype=np.float32), 50, axis=0)
+            rel_norm = (abs_actions - state[None, :]) / 0.1
+            return ActionChunk(abs_actions, rel_norm, None, abs_actions.copy(), rel_norm.copy())
+
+    now = [0.0]
+    exec_ = AsyncSmolVLAExecutor(
+        FakeRelativePredictor(),
+        request_stride=15,
+        joint_lowpass=False,
+        clock=lambda: now[0],
+        action_dim=3,
+        rtc_num_steps=5,
+        rtc_initial_delay=10,
+    )
+    img = np.zeros((480, 640, 3), dtype=np.uint8)
+    state0 = np.array([0.1, 0.2, -0.3], dtype=np.float32)
+    exec_.execution_chunk(img, state0, 1, observed_monotonic_s=0.0)
+    exec_.worker.future.result()  # wait for first inference
+    now[0] = 0.02 * 10
+    exec_.execution_chunk(img, state0, 2, observed_monotonic_s=now[0])
+    # Trigger second RTC request at tick 15 with shifted state1
+    now[0] = 0.02 * 15
+    state1 = np.array([0.2, 0.3, -0.2], dtype=np.float32)
+    exec_.execution_chunk(img, state1, 3, observed_monotonic_s=now[0])
+    exec_.worker.future.result()
+    exec_.reset_execution()
+
+    assert len(seen_prefixes) == 2
+    assert seen_prefixes[0][1] is None
+    expected_prefix = (np.array([0.5, 0.6, -0.4]) - state1) / 0.1
+    assert seen_prefixes[1][1].shape == (35, 3)
+    assert np.allclose(seen_prefixes[1][1][0], expected_prefix, atol=1e-5)
+
+
+def test_configure_vision_unfreeze_freezes_text_and_keeps_vision_connector_trainable():
+    class FakeVLMModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.vision_model = torch.nn.Linear(4, 4)
+            self.connector = torch.nn.Linear(4, 4)
+            self.text_model = torch.nn.Linear(4, 4)
+
+    class FakeVLMExpert(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.vlm = NS(model=FakeVLMModel())
+            self.vlm_mod = self.vlm.model
+            self.add_module("vlm_real", self.vlm_mod)
+            self.vlm = self.vlm_mod
+
+        def get_vlm_model(self):
+            return self.vlm_mod
+
+    class FakeModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = NS(vlm_with_expert=FakeVLMExpert())
+            self.add_module("vlm_with_expert", self.model.vlm_with_expert)
+            self.expert = torch.nn.Linear(4, 4)
+
+    m = FakeModel()
+    configure_vision_unfreeze(m, vision_lr=1e-5)
+    vlm_m = m.model.vlm_with_expert.get_vlm_model()
+    assert all(p.requires_grad for p in vlm_m.vision_model.parameters())
+    assert all(p.requires_grad for p in vlm_m.connector.parameters())
+    assert all(not p.requires_grad for p in vlm_m.text_model.parameters())
+    assert all(p.requires_grad for p in m.expert.parameters())
+    m.model.vlm_with_expert.train(True)
+    assert vlm_m.vision_model.training and vlm_m.connector.training and not vlm_m.text_model.training
+    groups = m.get_optim_params()
+    assert len(groups) == 2 and groups[0]["lr"] == 1e-5
+
+
+def test_compare_reference_chunk_accepts_three_axes():
+    a = np.zeros((50, 3), dtype=np.float32)
+    b = np.full((50, 3), 1e-6, dtype=np.float32)
+    res = live_exec.compare_reference_chunk(a, b, 0)
+    assert res["joint_rad"] < 1e-4 and "gripper_m" not in res
+    assert task_c_reference._expand_target(np.array([1.0, 2.0, 3.0]), [4.0, 5.0, 6.0]).tolist() == [
+        1.0,
+        2.0,
+        3.0,
+        4.0,
+        5.0,
+        6.0,
+    ]

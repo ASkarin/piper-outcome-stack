@@ -7,7 +7,15 @@ import json
 import math
 from pathlib import Path
 
-from .task_c import ACT_EXECUTION_RECIPE, EXECUTION_RECIPE, POSITION, select_task, text_field
+from .task_c import (
+    ACT_EXECUTION_RECIPE,
+    EXECUTION_RECIPE,
+    POSITION,
+    act_execution_settings,
+    select_task,
+    smolvla_rtc_settings,
+    text_field,
+)
 
 
 def trial_start(config, mode):
@@ -83,7 +91,30 @@ def prepare_policy(config, selected, directory):
     checkpoint = asset(policy.get("checkpoint"), "policy.checkpoint")
     reference = asset((policy.get("reference_inputs") or {}).get(key), f"reference_inputs.{key}")
     fixed = policy.get("fixed_gripper_m")
-    axes = 6 if fixed is not None else 7
+    fixed_wrist = policy.get("fixed_wrist_rad")
+    if fixed_wrist is not None:
+        if fixed is None:
+            raise ValueError("fixed_wrist_rad requires fixed_gripper_m at the A work pose")
+        if (
+            not isinstance(fixed_wrist, list)
+            or len(fixed_wrist) != 3
+            or not all(type(v) in (int, float) and math.isfinite(v) for v in fixed_wrist)
+        ):
+            raise ValueError("fixed_wrist_rad must list three finite wrist angles in radians")
+        for idx, (val, work_val, lo, hi) in enumerate(
+            zip(
+                fixed_wrist,
+                teleop_cfg.work_joint_rad[3:6],
+                safety.joint_lower[3:6],
+                safety.joint_upper[3:6],
+                strict=True,
+            ),
+            start=4,
+        ):
+            if not math.isclose(val, work_val, rel_tol=0, abs_tol=1e-12) or not lo <= val <= hi:
+                raise ValueError(f"fixed_wrist_rad J{idx} must match configured A work pose")
+        fixed_wrist = [float(v) for v in fixed_wrist]
+    axes = 3 if fixed_wrist is not None else (6 if fixed is not None else 7)
     if fixed is not None and (
         type(fixed) not in (int, float)
         or not math.isclose(fixed, teleop_cfg.work_gripper_m, rel_tol=0, abs_tol=1e-12)
@@ -104,22 +135,29 @@ def prepare_policy(config, selected, directory):
             checkpoint, task=selected["task"], vlm_assets=vlm
         )
     if predictor.action_dim != axes:
-        raise ValueError("checkpoint dimensions do not match the selected gripper mode")
+        raise ValueError("checkpoint dimensions do not match the selected gripper/wrist mode")
     predictor.model.float()
     predictor.model.config.use_amp = False
     if family == "act":
-        predictor.configure_action_steps(ACT_EXECUTION_RECIPE["n_action_steps"])
-        predictor.configure_temporal_ensemble(ACT_EXECUTION_RECIPE["temporal_ensemble_coeff"])
+        n_action_steps, te_coeff = act_execution_settings(policy)
+        predictor.configure_action_steps(n_action_steps)
+        predictor.configure_temporal_ensemble(te_coeff)
         executor = predictor
-        checks = verify_act_reference(executor, recorded, safety)
+        checks = verify_act_reference(executor, recorded, safety, fixed_wrist_rad=fixed_wrist)
         scope = (
-            "FP32 absolute ACT chunks and consecutive temporal ensemble targets on recorded inputs"
+            "FP32 absolute ACT chunks and consecutive execution targets on recorded inputs"
         )
     else:
+        stride, num_steps, initial_delay = smolvla_rtc_settings(policy)
         executor = AsyncSmolVLAExecutor(
-            predictor, request_stride=25, joint_lowpass=False, action_dim=axes
+            predictor,
+            request_stride=stride,
+            joint_lowpass=False,
+            action_dim=axes,
+            rtc_num_steps=num_steps,
+            rtc_initial_delay=initial_delay,
         )
-        checks = verify_rtc_reference(executor, recorded, safety)
+        checks = verify_rtc_reference(executor, recorded, safety, fixed_wrist_rad=fixed_wrist)
         scope = "FP32 first chunks, locally rebuilt RTC prefixes and projected targets on recorded inputs"
     if "start_ids" in recorded:
         for row, start in zip(checks, recorded["start_ids"].tolist(), strict=True):
@@ -147,6 +185,7 @@ def prepare_policy(config, selected, directory):
         gripper_reference=asdict(gripper),
         policy_action_dim=axes,
         fixed_gripper_m=teleop_cfg.work_gripper_m if fixed is not None else None,
+        fixed_wrist_rad=list(fixed_wrist) if fixed_wrist is not None else None,
     )
     return robot_cfg, teleop_cfg, safety, gripper, executor, evidence
 
@@ -241,6 +280,7 @@ def run_segment(robot_cfg, teleop_cfg, safety, gripper, predictor, selected, rep
                         if report.get("fixed_gripper_m") is None
                         else None,
                         fixed_gripper_m=report.get("fixed_gripper_m"),
+                        fixed_wrist_rad=report.get("fixed_wrist_rad"),
                     )
                 )
             except (Exception, KeyboardInterrupt) as exc:
@@ -275,21 +315,38 @@ def execute(config_path, mode, output, *, safety_path=None):
                 config["robot"]["safety_path"] = str(Path(safety_path).resolve(strict=True))
             policy = config.get("policy") or {}
             family = policy.get("type", "smolvla")
+            if family == "act":
+                n_action_steps, te_coeff = act_execution_settings(policy)
+                recipe = {
+                    **ACT_EXECUTION_RECIPE,
+                    "n_action_steps": n_action_steps,
+                    "temporal_ensemble_coeff": te_coeff,
+                    "seed": 42,
+                }
+            else:
+                stride, num_steps, initial_delay = smolvla_rtc_settings(policy)
+                recipe = {
+                    **EXECUTION_RECIPE,
+                    "request_stride": stride,
+                    "denoising_steps": num_steps,
+                    "initial_delay_ticks": initial_delay,
+                    "seed": 42,
+                }
             report.update(
                 policy_type=family,
                 policy_variant=policy.get("variant", "original"),
-                recipe={
-                    **(ACT_EXECUTION_RECIPE if family == "act" else EXECUTION_RECIPE),
-                    "seed": 42,
-                },
+                recipe=recipe,
                 config=config,
             )
             if policy.get("fixed_gripper_m") is not None:
                 report["recipe"]["gripper"] = "held_at_A"
+                if policy.get("fixed_wrist_rad") is not None:
+                    report["recipe"]["wrist"] = "held_at_A"
                 if family == "smolvla":
+                    pad_dims = 29 if policy.get("fixed_wrist_rad") is not None else 26
                     report["recipe"].update(
                         gripper_projection="none",
-                        action_padding="t*initial_noise for 26 structural dimensions",
+                        action_padding=f"t*initial_noise for {pad_dims} structural dimensions",
                     )
             starts, selected = trial_start(config, mode)
             report["available_start_ids"] = starts

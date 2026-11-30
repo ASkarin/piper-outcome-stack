@@ -61,15 +61,21 @@ class AsyncSmolVLAExecutor:
         joint_lowpass=True,
         clock=time.monotonic,
         action_dim=7,
+        rtc_num_steps=10,
+        rtc_initial_delay=20,
     ):
         self.action_dim = action_dim
         if type(joint_lowpass) is not bool:
             raise ValueError("joint_lowpass must explicitly select a boolean recipe")
+        if action_dim == 3 and joint_lowpass:
+            raise ValueError("three-joint SmolVLA execution currently requires joint_lowpass=False")
         self.predictor = predictor
         self.joint_lowpass = joint_lowpass
         self.clock = clock
         self.worker = None
         self.n_action_steps = request_stride
+        self.rtc_num_steps = rtc_num_steps
+        self.rtc_initial_delay = rtc_initial_delay
         self.reset_execution()
 
     def reset_execution(self):
@@ -127,7 +133,7 @@ class AsyncSmolVLAExecutor:
                 if self.joint_lowpass
                 else project_gripper(active.actions, "zero")
             )
-            if self.action_dim == 6 and not self.joint_lowpass:
+            if self.action_dim in (3, 6) and not self.joint_lowpass:
                 active.committed_model_actions = active.model_actions.copy()
             else:
                 active.committed_model_actions = self.predictor.encode_execution_actions(
@@ -143,6 +149,10 @@ class AsyncSmolVLAExecutor:
             consumed = (
                 observation_tick - previous.observation_tick if previous is not None else None
             )
+            if previous is not None and getattr(self.predictor, "is_relative_action", False):
+                options["previous_model_actions"] = self.predictor.encode_execution_actions(
+                    previous.execution_actions[consumed:], anchor_state=state
+                )
             prefix = options["previous_model_actions"]
             request = {
                 "guidance": self.rtc_guidance,
@@ -156,9 +166,9 @@ class AsyncSmolVLAExecutor:
                 "prefix_execution_actions": previous.execution_actions[consumed:].tolist()
                 if previous is not None
                 else None,
-                "guided_action_indices": list(range(6)),
+                "guided_action_indices": list(range(min(6, self.action_dim))),
                 "gripper_prefix_role": "held at A outside policy"
-                if self.action_dim == 6
+                if self.action_dim in (3, 6)
                 else "unguided model goal; live reference is committed by robot",
             }
             self.origins[observation_tick] = {
@@ -218,7 +228,7 @@ class AsyncSmolVLAExecutor:
 
     @property
     def target_transform(self):
-        if self.action_dim == 6:
+        if self.action_dim in (3, 6):
             return "butterworth2_5hz_joints" if self.joint_lowpass else "raw_joints"
         return (
             "butterworth2_5hz_joints_and_gripper_max_zero"

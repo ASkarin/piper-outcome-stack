@@ -42,8 +42,8 @@ def act_processors(
     from lerobot.processor.normalize_processor import NormalizerProcessorStep
 
     axes = config.action_feature.shape[0]
-    if (config.type, axes) not in (("act", 6), ("act_positive_gripper", 7)):
-        raise ValueError("expected six-joint ACT or seven-axis positive-gripper ACT")
+    if (config.type, axes) not in (("act", 3), ("act", 6), ("act_positive_gripper", 7)):
+        raise ValueError("expected three- or six-joint ACT or seven-axis positive-gripper ACT")
     if checkpoint is not None:
         pre, post = make_pre_post_processors(
             config,

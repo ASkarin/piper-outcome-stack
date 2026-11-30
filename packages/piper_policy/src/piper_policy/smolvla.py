@@ -18,8 +18,8 @@ def check_contract(config):
     if set(config.input_features) != {"observation.state", IMAGE_FEATURE}:
         raise ValueError("PiPER SmolVLA requires exactly state and d435 RGB")
     shape = tuple(config.input_features["observation.state"].shape)
-    if shape not in ((6,), (7,)):
-        raise ValueError("PiPER state must contain six joints with an optional gripper")
+    if shape not in ((3,), (6,), (7,)):
+        raise ValueError("PiPER state must contain three or six joints with an optional gripper")
     if tuple(config.input_features[IMAGE_FEATURE].shape) != (3, 480, 640):
         raise ValueError("PiPER RGB must be 640x480")
     if set(config.output_features) != {"action"} or tuple(config.action_feature.shape) != shape:
@@ -30,7 +30,7 @@ def check_contract(config):
         raise ValueError("this SmolVLA integration requires one observation and a 50-action chunk")
 
 
-def finetune_config(source_checkpoint, vlm_assets, *, action_dim=7):
+def finetune_config(source_checkpoint, vlm_assets, *, action_dim=7, unfreeze_vision=False):
     from lerobot.configs import FeatureType, PolicyFeature, PreTrainedConfig
     from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig  # noqa: F401
 
@@ -50,13 +50,48 @@ def finetune_config(source_checkpoint, vlm_assets, *, action_dim=7):
     config.empty_cameras = 0
     config.adapt_to_pi_aloha = False
     config.use_delta_joint_actions_aloha = False
-    config.freeze_vision_encoder = True
-    config.train_expert_only = True
+    config.freeze_vision_encoder = not unfreeze_vision
+    config.train_expert_only = not unfreeze_vision
     config.train_state_proj = True
     config.n_action_steps = 10
     config.use_amp = True
     check_contract(config)
     return config
+
+
+def configure_vision_unfreeze(model, *, vision_lr=None):
+    """Unfreeze VLM vision_model + connector while keeping text_model frozen."""
+    vlm_expert = model.model.vlm_with_expert
+    vlm = vlm_expert.vlm
+    vlm_model = vlm_expert.get_vlm_model()
+    for param in vlm.parameters():
+        param.requires_grad = False
+    for param in vlm_model.vision_model.parameters():
+        param.requires_grad = True
+    for param in vlm_model.connector.parameters():
+        param.requires_grad = True
+    vlm_model.text_model.eval()
+    original_train = vlm_expert.train
+
+    def train_keeping_text_eval(mode=True):
+        original_train(mode)
+        vlm_model.text_model.eval()
+        return vlm_expert
+
+    vlm_expert.train = train_keeping_text_eval
+    if vision_lr is not None:
+        vision_ids = {id(p) for p in vlm_model.vision_model.parameters()}
+        vision_params = [p for p in model.parameters() if p.requires_grad and id(p) in vision_ids]
+        other_params = [
+            p for p in model.parameters() if p.requires_grad and id(p) not in vision_ids
+        ]
+        if not vision_params or not other_params:
+            raise ValueError("vision unfreeze requires nonempty vision and non-vision groups")
+        model.get_optim_params = lambda: [
+            {"params": vision_params, "lr": float(vision_lr)},
+            {"params": other_params},
+        ]
+    return model
 
 
 class SmolVLAChunkPredictor:
@@ -145,7 +180,16 @@ class SmolVLAChunkPredictor:
         processor = PaperRTCProcessor(guidance=guidance) if enabled else None
         self.model.rtc_processor = self.model.model.rtc_processor = processor
 
-    def encode_execution_actions(self, physical):
+    @property
+    def is_relative_action(self):
+        from lerobot.processor.relative_action_processor import RelativeActionsProcessorStep
+
+        return any(
+            isinstance(step, RelativeActionsProcessorStep) and step.enabled
+            for step in self.preprocessor.steps
+        )
+
+    def encode_execution_actions(self, physical, *, anchor_state=None):
         from lerobot.processor import NormalizerProcessorStep
 
         if any(
@@ -161,6 +205,15 @@ class SmolVLAChunkPredictor:
         if len(normalizers) != 1:
             raise ValueError("expected one saved action normalizer")
         values = torch.as_tensor(physical, dtype=torch.float32, device=self.model.config.device)
+        if self.is_relative_action:
+            if anchor_state is None:
+                raise ValueError("relative SmolVLA action encoding requires anchor_state")
+            anchor = torch.as_tensor(
+                anchor_state, dtype=torch.float32, device=self.model.config.device
+            )
+            if anchor.shape != (self.action_dim,) or not torch.isfinite(anchor).all():
+                raise ValueError("relative SmolVLA anchor_state must match action_dim and be finite")
+            values = values - anchor.unsqueeze(0)
         with torch.no_grad():
             encoded = normalizers[0]({"action": values})["action"]
         return encoded.detach().float().cpu().numpy().copy()
