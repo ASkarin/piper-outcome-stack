@@ -312,6 +312,8 @@ def run(spec):
                         torch.count_nonzero(tail_grad[axes:]) == 0,
                         "native flow loss supervises structural output padding",
                     )
+                del loss, tail_grad
+                torch.cuda.empty_cache()
                 result["tail_gradient_zero"] = True
         updated = original_update(*args, **kwargs)
         result["updates"] += 1

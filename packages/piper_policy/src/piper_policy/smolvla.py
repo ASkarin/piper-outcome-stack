@@ -59,7 +59,7 @@ def finetune_config(source_checkpoint, vlm_assets, *, action_dim=7, unfreeze_vis
     return config
 
 
-def configure_vision_unfreeze(model, *, vision_lr=None):
+def configure_vision_unfreeze(model, *, vision_lr=None, vision_gradient_checkpointing=True):
     """Unfreeze VLM vision_model + connector while keeping text_model frozen."""
     vlm_expert = model.model.vlm_with_expert
     vlm = vlm_expert.vlm
@@ -70,6 +70,12 @@ def configure_vision_unfreeze(model, *, vision_lr=None):
         param.requires_grad = True
     for param in vlm_model.connector.parameters():
         param.requires_grad = True
+    if vision_gradient_checkpointing and hasattr(
+        vlm_model.vision_model, "gradient_checkpointing_enable"
+    ):
+        vlm_model.vision_model.gradient_checkpointing_enable(
+            gradient_checkpointing_kwargs={"use_reentrant": False}
+        )
     vlm_model.text_model.eval()
     original_train = vlm_expert.train
 
