@@ -340,7 +340,9 @@ def main(argv=None):
         "c", help="Check a Push-T policy or run from the configured A work pose"
     )
     task_c.add_argument("mode", choices=("check", "run"))
-    task_c.add_argument("model", nargs="?", choices=("original", "flat", "act"), default="original")
+    task_c.add_argument(
+        "model", nargs="?", choices=("original", "flat", "act", "smolvla"), default="original"
+    )
     for name in ("recover", "status", "link", "firmware", "limits", "acceleration"):
         sub.add_parser(name)
     for name in ("convert", "audit", "pauses"):

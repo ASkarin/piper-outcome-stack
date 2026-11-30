@@ -140,10 +140,23 @@ def witness_reload_and_rtc(checkpoint, development, live_model, pre, post, vlm_a
 
 def run(spec):
     root, output = Path(spec["run_root"]), Path(spec["output_dir"])
-    require(
-        not output.exists() and not (root / "training-status.json").exists(),
-        f"run already started: {root}",
-    )
+    resume_from = spec.get("resume_from")
+    resume_dir = Path(resume_from) if resume_from else None
+    start_step = 0
+    if resume_dir is not None:
+        step_file = resume_dir / "training_state" / "training_step.json"
+        require(step_file.exists(), f"missing resume training_step.json: {step_file}")
+        start_step = int(json.loads(step_file.read_text())["step"])
+        require(start_step > 0, f"invalid resume start_step: {start_step}")
+        status_path = root / "training-status.json"
+        backup_path = root / f"training-status.before-resume-{start_step:06d}.json"
+        if status_path.exists() and not backup_path.exists():
+            backup_path.write_text(status_path.read_text())
+    else:
+        require(
+            not output.exists() and not (root / "training-status.json").exists(),
+            f"run already started: {root}",
+        )
     root.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(4)
     jitter = build_image_transform(spec.get("photometric_jitter"))
@@ -190,7 +203,15 @@ def run(spec):
         development, development.evaluation_indices(spec["evaluation"]["samples_per_episode"])
     )
     cfg = training_config(spec, raw, development)
-    cfg.resume = False
+    if resume_dir is not None:
+        require(start_step < cfg.steps, f"start_step {start_step} >= target steps {cfg.steps}")
+        cfg.resume = True
+        cfg.checkpoint_path = resume_dir
+        cfg.policy.pretrained_path = str(resume_dir / "pretrained_model")
+        cfg.optimizer = cfg.policy.get_optimizer_preset()
+        cfg.scheduler = cfg.policy.get_scheduler_preset()
+    else:
+        cfg.resume = False
     cfg.policy.drop_n_last_frames = 0
     cfg.policy.num_steps = 10
     require(
@@ -212,28 +233,30 @@ def run(spec):
         unfreeze_vision=unfreeze_vision,
         vision_lr=vision_lr,
         gradient_accumulation_steps=grad_accum,
-        start_step=0,
+        start_step=start_step,
         target_step=cfg.steps,
         updates=0,
         source_checkpoint=spec["source_checkpoint"],
         source_revision=spec["source_revision"],
-        fresh_optimizer=True,
+        resume_from=str(resume_dir) if resume_dir is not None else None,
+        fresh_optimizer=resume_dir is None,
         hardware_io=False,
         sampling=sampling_summary,
     )
-    write_json(
-        root / "dataset-view.json",
-        dict(
-            train=sampling_summary,
-            train_state_statistics=raw.meta.stats["observation.state"],
-            train_action_statistics=raw.meta.stats["action"],
-            relative_action_statistics=relative_stats,
-            photometric_jitter=spec.get("photometric_jitter"),
-            development_demos=counts["development"],
-            development_segments=development.num_episodes,
-            data_manifest_sha256=spec["data_manifest_sha256"],
-        ),
-    )
+    if resume_dir is None or not (root / "dataset-view.json").exists():
+        write_json(
+            root / "dataset-view.json",
+            dict(
+                train=sampling_summary,
+                train_state_statistics=raw.meta.stats["observation.state"],
+                train_action_statistics=raw.meta.stats["action"],
+                relative_action_statistics=relative_stats,
+                photometric_jitter=spec.get("photometric_jitter"),
+                development_demos=counts["development"],
+                development_segments=development.num_episodes,
+                data_manifest_sha256=spec["data_manifest_sha256"],
+            ),
+        )
 
     started = time.monotonic()
     created_models = []
@@ -252,7 +275,10 @@ def run(spec):
 
     def make_policy(*args, **kwargs):
         model = original_policy(*args, **kwargs)
-        count = verify_initial_weights(model, spec["source_checkpoint"])
+        expected_weights = (
+            resume_dir / "pretrained_model" if resume_dir is not None else spec["source_checkpoint"]
+        )
+        count = verify_initial_weights(model, expected_weights)
         if unfreeze_vision:
             configure_vision_unfreeze(model, vision_lr=vision_lr)
         created_models.append(model)
@@ -261,13 +287,19 @@ def run(spec):
         snapshots["connector"] = next(vlm_model.connector.parameters()).detach().cpu().clone()
         snapshots["text"] = next(vlm_model.text_model.parameters()).detach().cpu().clone()
         snapshots["state_proj"] = model.model.state_proj.weight.detach().cpu().clone()
+        init_file = (
+            root / f"initialization-resume-{start_step:06d}.json"
+            if resume_dir is not None
+            else root / "initialization.json"
+        )
         write_json(
-            root / "initialization.json",
+            init_file,
             dict(
                 pretrained_tensors_equal=count,
-                step=0,
-                source_checkpoint=spec["source_checkpoint"],
+                step=start_step,
+                source_checkpoint=str(expected_weights),
                 source_revision=spec["source_revision"],
+                resumed=resume_dir is not None,
                 unfreeze_vision=unfreeze_vision,
                 vision_lr=vision_lr,
                 parameters=parameter_report(model),
@@ -291,7 +323,15 @@ def run(spec):
             raise TimeoutError("fixed training wall-clock ceiling reached")
         model, batch, optimizer = args[1], args[2], args[3]
         if result["updates"] == 0:
-            require(not optimizer.state, "optimizer moments were inherited")
+            if resume_dir is not None:
+                require(bool(optimizer.state), "optimizer moments were not restored on resume")
+                expected_groups = 2 if unfreeze_vision else 1
+                require(
+                    len(optimizer.param_groups) == expected_groups,
+                    f"expected {expected_groups} optimizer groups on resume, got {len(optimizer.param_groups)}",
+                )
+            else:
+                require(not optimizer.state, "optimizer moments were inherited")
             actions, state = model.prepare_action(batch), model.prepare_state(batch)
             require(
                 actions.shape[-1] == state.shape[-1] == 32
@@ -317,16 +357,17 @@ def run(spec):
                 result["tail_gradient_zero"] = True
         updated = original_update(*args, **kwargs)
         result["updates"] += 1
+        step_now = start_step + result["updates"]
         require(
             all(np.isfinite(float(v)) for v in updated[1].values() if isinstance(v, (int, float))),
             "nonfinite training metric",
         )
-        if result["updates"] == 1 or result["updates"] % 50 == 0 or result["updates"] == cfg.steps:
+        if result["updates"] == 1 or step_now % 50 == 0 or step_now == cfg.steps:
             with (root / "objective.jsonl").open("a") as stream:
-                stream.write(json.dumps(dict(step=result["updates"], **updated[1])) + "\n")
+                stream.write(json.dumps(dict(step=step_now, **updated[1])) + "\n")
             result.update(
                 status="running",
-                last_step=result["updates"],
+                last_step=step_now,
                 learning_rates=[g["lr"] for g in optimizer.param_groups],
                 max_allocated_cuda_gb=round(torch.cuda.max_memory_allocated() / 1e9, 3),
             )
@@ -358,7 +399,10 @@ def run(spec):
                     step_scheduler_with_optimizer=False,
                 ),
             )
-        require(result["updates"] == cfg.steps, "SmolVLA update count differs from budget")
+        require(
+            start_step + result["updates"] == cfg.steps,
+            f"SmolVLA step count differs from budget: {start_step} + {result['updates']} != {cfg.steps}",
+        )
         cp = output / "checkpoints" / f"{cfg.steps:06d}" / "pretrained_model"
         model = created_models[-1]
         vlm_model = model.model.vlm_with_expert.get_vlm_model()

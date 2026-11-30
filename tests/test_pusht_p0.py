@@ -295,3 +295,44 @@ def test_compare_reference_chunk_accepts_three_axes():
         5.0,
         6.0,
     ]
+
+
+def test_balanced_sampler_sample_exact_resume():
+    from piper_outcome_stack.training_windows import sampler_class
+
+    class SizedTrain:
+        episodes = [0]
+        meta = NS(episodes={"dataset_from_index": [0], "dataset_to_index": [20]})
+        weights = torch.full((20,), 1.0 / 20.0, dtype=torch.float64)
+
+        def __len__(self):
+            return 20
+
+    train = SizedTrain()
+    SamplerCls = sampler_class(train)
+    s_full = SamplerCls(
+        [0],
+        [20],
+        episode_indices_to_use=[0],
+        drop_n_last_frames=0,
+        shuffle=True,
+        seed=42,
+        absolute_to_relative_idx=None,
+    )
+    ep0 = list(s_full)
+    ep1 = list(s_full)
+    ep2 = list(s_full)
+
+    s_resumed = SamplerCls(
+        [0],
+        [20],
+        episode_indices_to_use=[0],
+        drop_n_last_frames=0,
+        shuffle=True,
+        seed=42,
+        absolute_to_relative_idx=None,
+    )
+    s_resumed.load_state_dict({"epoch": 1, "start_index": 7})
+    assert list(s_resumed) == ep1[7:]
+    assert list(s_resumed) == ep2
+    assert len(ep0) == 20

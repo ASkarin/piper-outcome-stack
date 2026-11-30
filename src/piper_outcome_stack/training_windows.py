@@ -211,18 +211,26 @@ def sampler_class(training, *, weights=None):
             require(
                 episode_indices_to_use == training.episodes, "sampler episode selection differs"
             )
-            self.seed, self.epoch = seed, 0
+            self.seed, self.epoch, self._start_index = seed, 0, 0
+
+        def state_dict(self):
+            return {"epoch": self.epoch, "start_index": self._start_index}
+
+        def load_state_dict(self, state):
+            self.epoch = int(state["epoch"])
+            self._start_index = int(state["start_index"])
 
         def __len__(self):
             return len(training)
 
         def __iter__(self):
             generator = torch.Generator().manual_seed(self.seed + self.epoch)
+            indices = torch.multinomial(
+                sampling_weights, len(self), replacement=True, generator=generator
+            ).tolist()
+            start = self._start_index
+            self._start_index = 0
             self.epoch += 1
-            return iter(
-                torch.multinomial(
-                    sampling_weights, len(self), replacement=True, generator=generator
-                ).tolist()
-            )
+            return iter(indices[start:])
 
     return BalancedSampler

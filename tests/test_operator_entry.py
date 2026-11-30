@@ -368,7 +368,7 @@ def test_c_model_selector_binds_only_the_requested_candidate(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("mode", ["check", "run"])
-@pytest.mark.parametrize("variant", ["original", "act", "flat"])
+@pytest.mark.parametrize("variant", ["original", "act", "flat", "smolvla"])
 def test_current_c_trial_safety_reaches_all_named_check_and_run_commands(
     tmp_path, monkeypatch, mode, variant
 ):
