@@ -187,14 +187,26 @@ def test_cli_has_no_parallel_experiment_or_dataset_lifecycle():
 
 @pytest.mark.parametrize(
     ("command", "entrypoint"),
-    [("teleoperate", "teleoperate_main"), ("record", "record_main")],
+    [
+        ("teleoperate", "lerobot_robot_outcome_piper.cli.teleoperate_main"),
+        ("record", "lerobot_robot_outcome_piper.cli.record_main"),
+        ("replay", "lerobot_robot_outcome_piper.cli.replay_main"),
+        ("train", "piper_outcome_stack.training.train_main"),
+    ],
 )
 def test_canonical_cli_forwards_fake_lerobot_workflows(monkeypatch, command, entrypoint):
     calls = []
-    monkeypatch.setattr(
-        f"lerobot_robot_outcome_piper.cli.{entrypoint}",
-        lambda argv: calls.append(list(argv)),
-    )
+
+    def workflow(argv):
+        calls.append(list(argv))
+        return {"frames": 42}
+
+    monkeypatch.setattr(entrypoint, workflow)
 
     assert project_cli.main([command, "--robot.type=outcome_piper", "--fake-smoke=true"]) == 0
     assert calls == [["--robot.type=outcome_piper", "--fake-smoke=true"]]
+
+
+def test_cli_forwards_tool_exit_code(monkeypatch):
+    monkeypatch.setattr("piper_outcome_stack.ops.xbox_input.main", lambda argv: 130)
+    assert project_cli.main(["xbox-input"]) == 130

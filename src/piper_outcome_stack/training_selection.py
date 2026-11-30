@@ -10,20 +10,24 @@ def is_successful_demonstration(outcome):
 
 
 def xbox_outcomes(root):
-    from lerobot_robot_outcome_piper.raw_io import read_jsonl
+    from lerobot_robot_outcome_piper.raw_io import iter_jsonl
 
     outcomes = {}
     for path in (Path(root) / "telemetry").glob("*/events.jsonl"):
-        events = read_jsonl(path)
-        saved = {
-            (e["episode_index"], e["attempt"]) for e in events if e["event"] == "episode_saved"
-        }
-        for e in events:
-            if e["event"] == "episode_outcome" and (e["episode_index"], e["attempt"]) in saved:
-                index = e["episode_index"]
-                if index in outcomes:
-                    raise ValueError("duplicate saved episode outcome")
-                outcomes[index] = e
+        saved = set()
+        labels = []
+        for event in iter_jsonl(path):
+            if event["event"] == "episode_saved":
+                saved.add((event["episode_index"], event["attempt"]))
+            elif event["event"] == "episode_outcome":
+                labels.append(event)
+        for label in labels:
+            index = label["episode_index"]
+            if (index, label["attempt"]) not in saved:
+                continue
+            if index in outcomes:
+                raise ValueError("duplicate saved episode outcome")
+            outcomes[index] = label
     mapping_path = Path(root) / "demonstration-segments.json"
     if mapping_path.exists():
         segments = json.loads(mapping_path.read_text())["segments"]
@@ -43,7 +47,8 @@ def xbox_outcomes(root):
     return outcomes
 
 
-def require_successful_selection(root, episodes):
+def _validated_outcomes(root, episodes):
+    """Read the saved outcomes and verify the requested subset."""
     if episodes is None or not episodes or len(set(episodes)) != len(episodes):
         raise ValueError(
             "Xbox behavior cloning requires an explicit distinct episode selection; use prepare-training"
@@ -52,6 +57,11 @@ def require_successful_selection(root, episodes):
     for index in episodes:
         if not is_successful_demonstration(outcomes.get(index, {})):
             raise ValueError(f"episode {index} is not an explicitly successful valid demonstration")
+    return outcomes
+
+
+def require_successful_selection(root, episodes):
+    _validated_outcomes(root, episodes)
 
 
 def prepare(config_path, output_config, validation_episodes):
@@ -64,9 +74,8 @@ def prepare(config_path, output_config, validation_episodes):
         raise ValueError("this selection command requires an audited Xbox conversion")
     dataset = LeRobotDataset(cfg["dataset"]["repo_id"], root=root)
     audit = verify_telemetry(root, dataset)
-    outcomes = xbox_outcomes(root)
+    outcomes = _validated_outcomes(root, validation_episodes)
     successful = sorted(i for i, e in outcomes.items() if is_successful_demonstration(e))
-    require_successful_selection(root, validation_episodes)
     # All continuous segments from one original demonstration stay in one split.
     validation_parents = {
         (outcomes[i].get("source_session"), outcomes[i].get("source_episode_index", i))

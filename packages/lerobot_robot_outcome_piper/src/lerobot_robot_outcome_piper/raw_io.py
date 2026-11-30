@@ -5,8 +5,14 @@ import os
 from pathlib import Path
 
 
+def iter_jsonl(path):
+    with Path(path).open() as stream:
+        for line in stream:
+            yield json.loads(line)
+
+
 def read_jsonl(path):
-    return [json.loads(line) for line in Path(path).read_text().splitlines()]
+    return list(iter_jsonl(path))
 
 
 def write_json(path, value):

@@ -4,8 +4,9 @@ Raw frames are never removed. The same rule annotates live telemetry and builds
 the offline conversion map, including existing captures with transient reasons.
 """
 
-import json
 from pathlib import Path
+
+from .raw_io import iter_jsonl
 
 
 class DemonstrationTracker:
@@ -58,8 +59,7 @@ def segments_from_telemetry(root):
     """Map saved attempts to contiguous eligible ranges; exclude discarded attempts."""
     groups, saved = {}, {}
     for path in sorted((Path(root) / "telemetry").glob("*/events.jsonl")):
-        for line in path.open():
-            event = json.loads(line)
+        for event in iter_jsonl(path):
             if event["event"] not in ("frame_pending", "episode_saved"):
                 continue
             key = (path.parent.name, event["episode_index"], event["attempt"])

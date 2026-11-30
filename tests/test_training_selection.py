@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 import pytest
-from piper_outcome_stack.training_selection import require_successful_selection
+from piper_outcome_stack.training_selection import require_successful_selection, xbox_outcomes
 
 
 def test_success_selection_is_explicit_and_whole_episode(tmp_path):
@@ -26,6 +26,24 @@ def test_success_selection_is_explicit_and_whole_episode(tmp_path):
     for values in [None, [], [0, 0], [1], [2], [3], [4]]:
         with pytest.raises(ValueError):
             require_successful_selection(tmp_path, values)
+
+
+def test_outcomes_match_saved_attempt_within_its_session(tmp_path):
+    label = dict(event="episode_outcome", episode_index=0, attempt=2, task_outcome="success")
+    sessions = {
+        "first": [
+            dict(label, attempt=1),
+            label,
+            dict(event="frame_pending"),
+            dict(event="episode_saved", episode_index=0, attempt=2),
+        ],
+        "second": [dict(label, task_outcome="failure")],
+    }
+    for session, events in sessions.items():
+        log = tmp_path / "telemetry" / session / "events.jsonl"
+        log.parent.mkdir(parents=True)
+        log.write_text("".join(json.dumps(event) + "\n" for event in events))
+    assert xbox_outcomes(tmp_path) == {0: label}
 
 
 def test_raw_conversion_generates_reviewable_success_split(tmp_path):
