@@ -15,8 +15,9 @@ class JointLowPassPlan:
     cutoff_hz = 5.0
 
     def __init__(self, initial_state):
+        self.axes = min(6, len(initial_state))
         self.sos = butter(2, self.cutoff_hz, fs=50, output="sos")
-        self.initial_zi = sosfilt_zi(self.sos)[:, :, None] * initial_state[None, None, :6]
+        self.initial_zi = sosfilt_zi(self.sos)[:, :, None] * initial_state[None, None, : self.axes]
         self.origin = self.start_index = self.states = self.actions = None
 
     def publish(self, raw, origin_tick, publication_tick):
@@ -30,11 +31,15 @@ class JointLowPassPlan:
             if not self.start_index <= previous_index <= len(self.actions):
                 raise TimeoutError("low-pass continuity exceeds the previous action horizon")
             zi = self.states[previous_index].copy()
-        actions = project_gripper(raw, "zero").astype(np.float64)
+        actions = (
+            raw.astype(np.float64, copy=True)
+            if raw.shape[-1] in (3, 6)
+            else project_gripper(raw, "zero").astype(np.float64)
+        )
         states = np.repeat(zi[None], len(raw) + 1, axis=0)
         for index in range(start, len(raw)):
-            actions[index : index + 1, :6], zi = sosfilt(
-                self.sos, raw[index : index + 1, :6], axis=0, zi=zi
+            actions[index : index + 1, : self.axes], zi = sosfilt(
+                self.sos, raw[index : index + 1, : self.axes], axis=0, zi=zi
             )
             states[index + 1] = zi
         self.origin, self.start_index = origin_tick, start
@@ -67,8 +72,6 @@ class AsyncSmolVLAExecutor:
         self.action_dim = action_dim
         if type(joint_lowpass) is not bool:
             raise ValueError("joint_lowpass must explicitly select a boolean recipe")
-        if action_dim == 3 and joint_lowpass:
-            raise ValueError("three-joint SmolVLA execution currently requires joint_lowpass=False")
         self.predictor = predictor
         self.joint_lowpass = joint_lowpass
         self.clock = clock
@@ -135,6 +138,11 @@ class AsyncSmolVLAExecutor:
             )
             if self.action_dim in (3, 6) and not self.joint_lowpass:
                 active.committed_model_actions = active.model_actions.copy()
+            elif getattr(self.predictor, "is_relative_action", False):
+                active.committed_model_actions = self.predictor.encode_execution_actions(
+                    active.execution_actions,
+                    anchor_state=self.origins[active.observation_tick]["state"],
+                )
             else:
                 active.committed_model_actions = self.predictor.encode_execution_actions(
                     active.execution_actions

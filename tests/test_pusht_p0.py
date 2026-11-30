@@ -336,3 +336,70 @@ def test_balanced_sampler_sample_exact_resume():
     assert list(s_resumed) == ep1[7:]
     assert list(s_resumed) == ep2
     assert len(ep0) == 20
+
+
+def test_three_joint_lowpass_reduces_high_freq_jitter_and_preserves_continuity():
+    from piper_policy.smolvla_execution import JointLowPassPlan
+    from piper_outcome_stack.task_c import smolvla_joint_lowpass
+
+    assert smolvla_joint_lowpass({}) is False
+    assert smolvla_joint_lowpass({"joint_lowpass": True}) is True
+    with pytest.raises(ValueError):
+        smolvla_joint_lowpass({"joint_lowpass": "yes"})
+
+    t = np.arange(50, dtype=np.float64)
+    # Smooth ramp + 25Hz +/-0.01 rad jitter
+    raw1 = np.stack([0.002 * t + 0.01 * ((-1.0) ** t)] * 3, axis=-1)
+    plan = JointLowPassPlan(np.zeros(3, dtype=np.float64))
+    filt1 = plan.publish(raw1, origin_tick=0, publication_tick=0)
+    assert filt1.shape == (50, 3)
+    raw_d2 = float(np.sqrt(np.mean(np.diff(raw1, n=2, axis=0) ** 2)))
+    filt_d2 = float(np.sqrt(np.mean(np.diff(filt1, n=2, axis=0) ** 2)))
+    assert filt_d2 < raw_d2 * 0.15
+
+    # Publish overlapping chunk at tick 15 with identical signal and verify zero discontinuity
+    raw2 = np.stack([0.002 * (t + 15) + 0.01 * ((-1.0) ** (t + 15))] * 3, axis=-1)
+    filt2 = plan.publish(raw2, origin_tick=15, publication_tick=25)
+    assert np.allclose(filt2[10:35], filt1[25:50], atol=1e-10)
+
+
+def test_async_relative_smolvla_with_three_joint_lowpass():
+    class FakeRelativePredictor:
+        is_relative_action = True
+
+        def __init__(self):
+            self.model = NS(reset=lambda: None)
+
+        def configure_rtc(self, *args, **kwargs):
+            pass
+
+        def encode_execution_actions(self, actions, *, anchor_state=None):
+            assert anchor_state is not None
+            return np.asarray(actions, dtype=np.float32) - np.asarray(anchor_state, dtype=np.float32)
+
+        def predict_chunk(self, image, state, **kwargs):
+            t = np.arange(50, dtype=np.float32)
+            act = np.asarray(state, dtype=np.float32)[None, :] + 0.005 * ((-1.0) ** t)[:, None]
+            return ActionChunk(act, act - state, None, act.copy(), act - state)
+
+    now = [0.0]
+    exec_ = AsyncSmolVLAExecutor(
+        FakeRelativePredictor(),
+        request_stride=15,
+        joint_lowpass=True,
+        clock=lambda: now[0],
+        action_dim=3,
+        rtc_num_steps=5,
+        rtc_initial_delay=10,
+    )
+    img = np.zeros((16, 16, 3), dtype=np.uint8)
+    s0 = np.array([0.1, 1.2, -0.9], dtype=np.float32)
+    exec_.execution_chunk(img, s0, 1, observed_monotonic_s=0.0)
+    exec_.worker.future.result()
+    now[0] = 0.02 * 10
+    chunk, idx, changed = exec_.execution_chunk(img, s0, 2, observed_monotonic_s=now[0])
+    assert changed and idx == 10
+    target = exec_.select_target(chunk, chunk_index=idx, new_chunk=changed)
+    assert target.shape == (3,) and exec_.target_transform == "butterworth2_5hz_joints"
+    assert exec_.timeline.active.committed_model_actions.shape == (50, 3)
+    exec_.reset_execution()

@@ -159,9 +159,14 @@ def verify_rtc_reference(executor, reference, safety, *, fixed_wrist_rad=None):
         execution_error = compare_reference_chunk(
             execution, reference["expected_rtc_execution_chunks"][i], f"{i} projected RTC"
         )
+        checked_execution = execution
+        if getattr(executor, "joint_lowpass", False):
+            from piper_policy.smolvla_execution import JointLowPassPlan
+
+            checked_execution = JointLowPassPlan(policy_state).publish(second.actions, 0, 0)
         rejected = []
         previous = state
-        for step, target in enumerate(execution):
+        for step, target in enumerate(checked_execution):
             expanded = _expand_target(target, fixed_wrist_rad)
             bounds = recorded_target_check(previous, expanded, safety)
             if bounds["status"] == "rejected":
@@ -177,7 +182,7 @@ def verify_rtc_reference(executor, reference, safety, *, fixed_wrist_rad=None):
                 rtc_prefix_steps=len(prefix),
                 rtc_error=rtc_error,
                 rtc_execution_error=execution_error,
-                rtc_commands_checked=len(execution),
+                rtc_commands_checked=len(checked_execution),
                 rtc_command_rejections=rejected,
             )
         )

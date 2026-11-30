@@ -66,6 +66,14 @@ def smolvla_rtc_settings(policy):
     return stride, steps, delay
 
 
+def smolvla_joint_lowpass(policy):
+    """Resolve explicit or default causal 5Hz Butterworth joint low-pass filter flag."""
+    value = (policy or {}).get("joint_lowpass", EXECUTION_RECIPE["joint_lowpass"])
+    if type(value) is not bool:
+        raise ValueError("C SmolVLA joint_lowpass must be a boolean")
+    return value
+
+
 def text_field(value, name):
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"C configuration requires {name}")

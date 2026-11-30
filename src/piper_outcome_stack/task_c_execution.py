@@ -13,6 +13,7 @@ from .task_c import (
     POSITION,
     act_execution_settings,
     select_task,
+    smolvla_joint_lowpass,
     smolvla_rtc_settings,
     text_field,
 )
@@ -149,10 +150,11 @@ def prepare_policy(config, selected, directory):
         )
     else:
         stride, num_steps, initial_delay = smolvla_rtc_settings(policy)
+        joint_lowpass = smolvla_joint_lowpass(policy)
         executor = AsyncSmolVLAExecutor(
             predictor,
             request_stride=stride,
-            joint_lowpass=False,
+            joint_lowpass=joint_lowpass,
             action_dim=axes,
             rtc_num_steps=num_steps,
             rtc_initial_delay=initial_delay,
@@ -325,11 +327,13 @@ def execute(config_path, mode, output, *, safety_path=None):
                 }
             else:
                 stride, num_steps, initial_delay = smolvla_rtc_settings(policy)
+                joint_lowpass = smolvla_joint_lowpass(policy)
                 recipe = {
                     **EXECUTION_RECIPE,
                     "request_stride": stride,
                     "denoising_steps": num_steps,
                     "initial_delay_ticks": initial_delay,
+                    "joint_lowpass": joint_lowpass,
                     "seed": 42,
                 }
             report.update(
