@@ -207,9 +207,10 @@ def run(spec):
         require(start_step < cfg.steps, f"start_step {start_step} >= target steps {cfg.steps}")
         cfg.resume = True
         cfg.checkpoint_path = resume_dir
-        cfg.policy.pretrained_path = str(resume_dir / "pretrained_model")
+        cfg.policy.pretrained_path = resume_dir / "pretrained_model"
         cfg.optimizer = cfg.policy.get_optimizer_preset()
         cfg.scheduler = cfg.policy.get_scheduler_preset()
+        cfg._resolve_resume_checkpoint = lambda: None
     else:
         cfg.resume = False
     cfg.policy.drop_n_last_frames = 0
