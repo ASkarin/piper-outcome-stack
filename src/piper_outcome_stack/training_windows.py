@@ -51,6 +51,8 @@ def pusht_clean_tail_weights(
     final_withdrawal_boost=2.5,
     final_tail_min_motion_deg=0.2,
     final_still_weight=0.25,
+    boost_sessions=None,
+    boost_cell_fraction=None,
 ):
     """Balance cells/demos while removing slow middle-pause tails and boosting final withdrawal."""
     demo_segments = defaultdict(list)
@@ -66,6 +68,14 @@ def pusht_clean_tail_weights(
         len(demo_segments) == expected_demos and len(cells) == expected_cells,
         f"window demo/cell coverage differs: {len(demo_segments)}/{len(cells)}",
     )
+    boost_set = set(boost_sessions) if boost_sessions else None
+    if boost_set is not None or boost_cell_fraction is not None:
+        require(
+            boost_set is not None
+            and boost_cell_fraction is not None
+            and 0.0 < float(boost_cell_fraction) < 1.0,
+            "boost_sessions requires boost_cell_fraction strictly in (0, 1)",
+        )
     active_axes = min(3, raw.actions.shape[1])
     states_deg = np.degrees(raw.states[:, :active_axes].astype(np.float64))
     actions_deg = np.degrees(raw.actions[:, :active_axes].astype(np.float64))
@@ -102,8 +112,28 @@ def pusht_clean_tail_weights(
                         multipliers[i] = float(final_withdrawal_boost)
                         stats["boosted_final_active_frames"] += 1
     weights = torch.zeros(len(raw), dtype=torch.float64)
-    for demos in cells.values():
-        demo_mass = 1.0 / (len(cells) * len(demos))
+    cells_summary = []
+    for (task, layout), demos in sorted(cells.items()):
+        cell_mass = 1.0 / len(cells)
+        if boost_set is None:
+            demo_masses = {demo: cell_mass / len(demos) for demo in demos}
+            cell_extra = {}
+        else:
+            boosted = [demo for demo in demos if demo[0] in boost_set]
+            base = [demo for demo in demos if demo[0] not in boost_set]
+            require(
+                bool(boosted) and bool(base),
+                f"cell {(task, layout)} requires both boosted and base demos",
+            )
+            frac = float(boost_cell_fraction)
+            demo_masses = {demo: cell_mass * frac / len(boosted) for demo in boosted}
+            demo_masses.update({demo: cell_mass * (1.0 - frac) / len(base) for demo in base})
+            cell_extra = dict(
+                boost_demos=len(boosted),
+                base_demos=len(base),
+                boost_probability=cell_mass * frac,
+                base_probability=cell_mass * (1.0 - frac),
+            )
         for demo in demos:
             indices = [i for _, start, end in demo_segments[demo] for i in range(start, end)]
             local = multipliers[indices]
@@ -112,17 +142,16 @@ def pusht_clean_tail_weights(
                 local = np.ones(len(indices), dtype=np.float64)
                 total = float(len(indices))
                 stats["fallback_demos"] += 1
-            weights[indices] = torch.from_numpy((local / total) * demo_mass)
+            weights[indices] = torch.from_numpy((local / total) * demo_masses[demo])
+        cells_summary.append(
+            dict(task=task, layout=layout, demos=len(demos), probability=cell_mass, **cell_extra)
+        )
     require(
         bool((weights >= 0).all())
         and int((weights > 0).sum()) > 0
         and abs(float(weights.sum()) - 1.0) < 1e-10,
         "clean-tail sampling mass does not sum to one",
     )
-    cells_summary = [
-        dict(task=task, layout=layout, demos=len(demos), probability=1 / len(cells))
-        for (task, layout), demos in sorted(cells.items())
-    ]
     return weights, dict(
         cells=cells_summary,
         nonzero_anchors=int((weights > 0).sum()),
@@ -134,6 +163,8 @@ def pusht_clean_tail_weights(
             final_withdrawal_boost=final_withdrawal_boost,
             final_tail_min_motion_deg=final_tail_min_motion_deg,
             final_still_weight=final_still_weight,
+            boost_sessions=sorted(boost_set) if boost_set is not None else None,
+            boost_cell_fraction=float(boost_cell_fraction) if boost_cell_fraction is not None else None,
         ),
         **stats,
     )

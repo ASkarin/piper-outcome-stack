@@ -547,3 +547,47 @@ def test_predictor_configure_noise_scale_and_compile_validation():
         p.configure_compile("max-autotune")
     p.configure_compile(None)
     assert p.compile_mode is None
+
+
+def test_pusht_clean_tail_weights_session_group_boosting():
+    starts, ends, lineage, states, actions = [], [], [], [], []
+    offset = 0
+    for layout in ("start-01", "start-02"):
+        for session, n_demos in (("base", 4), ("rec", 1)):
+            for ep in range(n_demos):
+                s = np.zeros((30, 3), dtype=np.float32)
+                a = np.zeros((30, 3), dtype=np.float32)
+                for i in range(30):
+                    s[i, 0] = np.radians(i * 0.5)
+                    a[i, 0] = np.radians((i + 1) * 0.5)
+                starts.append(offset)
+                offset += 30
+                ends.append(offset)
+                lineage.append(
+                    dict(source_session=session, source_episode=ep, task="push", layout=layout)
+                )
+                states.append(s)
+                actions.append(a)
+    raw_obj = type("Raw", (), {"__len__": lambda self: len(self.actions)})()
+    raw_obj.starts, raw_obj.ends, raw_obj.lineage = starts, ends, lineage
+    raw_obj.states, raw_obj.actions = np.concatenate(states), np.concatenate(actions)
+
+    weights, summary = pusht_clean_tail_weights(
+        raw_obj,
+        expected_demos=10,
+        expected_cells=2,
+        boost_sessions=["rec"],
+        boost_cell_fraction=0.35,
+    )
+    assert abs(float(weights.sum()) - 1.0) < 1e-10
+    rec_mass = sum(
+        float(weights[st:en].sum())
+        for st, en, src in zip(starts, ends, lineage)
+        if src["source_session"] == "rec"
+    )
+    assert abs(rec_mass - 0.35) < 1e-10
+    assert summary["cells"][0]["boost_demos"] == 1 and summary["cells"][0]["base_demos"] == 4
+    with pytest.raises(RuntimeError):
+        pusht_clean_tail_weights(
+            raw_obj, expected_demos=10, expected_cells=2, boost_sessions=["missing"], boost_cell_fraction=0.35
+        )
