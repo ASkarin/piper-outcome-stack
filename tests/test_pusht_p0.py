@@ -552,9 +552,12 @@ def test_predictor_configure_noise_scale_and_compile_validation():
 def test_pusht_clean_tail_weights_session_group_boosting():
     starts, ends, lineage, states, actions = [], [], [], [], []
     offset = 0
+    next_ep = {"base": 0, "rec": 0}
     for layout in ("start-01", "start-02"):
         for session, n_demos in (("base", 4), ("rec", 1)):
-            for ep in range(n_demos):
+            for _ in range(n_demos):
+                ep = next_ep[session]
+                next_ep[session] += 1
                 s = np.zeros((30, 3), dtype=np.float32)
                 a = np.zeros((30, 3), dtype=np.float32)
                 for i in range(30):
