@@ -1,5 +1,6 @@
 """PiPER arm and arm-with-gripper contracts for a single RGB SmolVLA policy."""
 
+import math
 from pathlib import Path
 
 import numpy as np
@@ -103,12 +104,19 @@ def configure_vision_unfreeze(model, *, vision_lr=None, vision_gradient_checkpoi
 class SmolVLAChunkPredictor:
     """Official absolute-action inference with explicit task and chunk cadence."""
 
+    noise_scale = 1.0
+    compile_mode = None
+    _compiled_originals = None
+
     def __init__(self, model, preprocessor, postprocessor, task):
         check_contract(model.config)
         if not isinstance(task, str) or not task.strip():
             raise ValueError("SmolVLA requires a nonempty task instruction")
         self.model, self.preprocessor, self.postprocessor = model, preprocessor, postprocessor
         self.task = task
+        self.noise_scale = 1.0
+        self.compile_mode = None
+        self._compiled_originals = None
         self.configure_action_steps(model.config.n_action_steps)
 
     @property
@@ -153,6 +161,26 @@ class SmolVLAChunkPredictor:
     def configure_temporal_ensemble(self, coefficient):
         if coefficient is not None:
             raise ValueError("SmolVLA currently executes queued chunks without temporal ensemble")
+
+    def configure_noise_scale(self, scale):
+        if type(scale) not in (int, float) or not math.isfinite(scale) or not 0.0 <= scale <= 1.0:
+            raise ValueError("SmolVLA noise_scale must be a finite number within [0.0, 1.0]")
+        self.noise_scale = float(scale)
+
+    def configure_compile(self, mode=None):
+        if mode not in (None, "default", "reduce-overhead"):
+            raise ValueError("SmolVLA compile_mode must be null, 'default', or 'reduce-overhead'")
+        flow = self.model.model
+        if self._compiled_originals is None:
+            self._compiled_originals = (flow.embed_prefix, flow.denoise_step)
+        orig_embed, orig_denoise = self._compiled_originals
+        if mode is None:
+            flow.embed_prefix = orig_embed
+            flow.denoise_step = orig_denoise
+        else:
+            flow.embed_prefix = torch.compile(orig_embed, mode=mode)
+            flow.denoise_step = torch.compile(orig_denoise, mode=mode)
+        self.compile_mode = mode
 
     def configure_rtc(self, enabled=True, *, num_steps=10, guidance="native"):
         from lerobot.policies.rtc.configuration_rtc import RTCConfig
@@ -283,13 +311,19 @@ class SmolVLAChunkPredictor:
                 noise = torch.as_tensor(noise, dtype=torch.float32, device=self.model.config.device)
                 if noise.shape != (1, 50, self.model.config.max_action_dim):
                     raise ValueError("invalid explicit SmolVLA noise shape")
-            initial_noise = (
-                self.model.model.sample_noise(
+                initial_noise = noise
+            elif self.noise_scale == 0.0:
+                initial_noise = torch.zeros(
+                    (1, 50, self.model.config.max_action_dim),
+                    dtype=torch.float32,
+                    device=self.model.config.device,
+                )
+            else:
+                initial_noise = self.model.model.sample_noise(
                     (1, 50, self.model.config.max_action_dim), self.model.config.device
                 )
-                if noise is None
-                else noise
-            )
+                if self.noise_scale != 1.0:
+                    initial_noise = initial_noise * self.noise_scale
             if previous_model_actions is not None:
                 if self.model.config.rtc_config is None or not self.model.config.rtc_config.enabled:
                     raise ValueError("a previous chunk requires RTC to be enabled")

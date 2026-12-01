@@ -74,6 +74,45 @@ def smolvla_joint_lowpass(policy):
     return value
 
 
+def smolvla_smoothing_settings(policy):
+    """Resolve joint smoothing mode ('none'|'zero_phase_5hz'|'causal_5hz') and C1 swap blend steps."""
+    policy = policy or {}
+    lowpass = smolvla_joint_lowpass(policy)
+    smoothing = policy.get("joint_smoothing")
+    if smoothing is None:
+        smoothing = "causal_5hz" if lowpass else "none"
+    if smoothing not in ("none", "zero_phase_5hz", "causal_5hz"):
+        raise ValueError(
+            "C SmolVLA joint_smoothing must be 'none', 'zero_phase_5hz', or 'causal_5hz'"
+        )
+    if lowpass and smoothing == "none":
+        raise ValueError("C SmolVLA joint_lowpass=True conflicts with joint_smoothing='none'")
+    blend = policy.get("swap_blend_steps", 0)
+    if type(blend) is not int or not 0 <= blend <= 25:
+        raise ValueError("C SmolVLA swap_blend_steps must be an integer within 0..25")
+    if smoothing == "causal_5hz" and blend > 0:
+        raise ValueError("C SmolVLA causal_5hz cannot be combined with swap_blend_steps")
+    return smoothing, blend
+
+
+def smolvla_noise_scale(policy):
+    """Resolve flow-matching initial noise scale in [0.0, 1.0] (1.0=standard Gaussian, 0.0=ODE)."""
+    value = (policy or {}).get("noise_scale", 1.0)
+    if type(value) not in (int, float) or not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        raise ValueError("C SmolVLA noise_scale must be a finite number within [0.0, 1.0]")
+    return float(value)
+
+
+def smolvla_compile_mode(policy):
+    """Resolve optional torch.compile mode (null, 'default', or 'reduce-overhead')."""
+    value = (policy or {}).get("compile_mode")
+    if value not in (None, "default", "reduce-overhead"):
+        raise ValueError(
+            "C SmolVLA compile_mode must be null, 'default', or 'reduce-overhead'"
+        )
+    return value
+
+
 def text_field(value, name):
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"C configuration requires {name}")

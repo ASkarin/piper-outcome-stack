@@ -403,3 +403,147 @@ def test_async_relative_smolvla_with_three_joint_lowpass():
     assert target.shape == (3,) and exec_.target_transform == "butterworth2_5hz_joints"
     assert exec_.timeline.active.committed_model_actions.shape == (50, 3)
     exec_.reset_execution()
+
+
+def test_smolvla_smoothing_noise_and_compile_settings_validation():
+    assert task_c.smolvla_smoothing_settings({}) == ("none", 0)
+    assert task_c.smolvla_smoothing_settings({"joint_lowpass": True}) == ("causal_5hz", 0)
+    assert task_c.smolvla_smoothing_settings(
+        {"joint_smoothing": "zero_phase_5hz", "swap_blend_steps": 4}
+    ) == ("zero_phase_5hz", 4)
+    assert task_c.smolvla_smoothing_settings({"swap_blend_steps": 4}) == ("none", 4)
+    with pytest.raises(ValueError):
+        task_c.smolvla_smoothing_settings({"joint_lowpass": True, "joint_smoothing": "none"})
+    with pytest.raises(ValueError):
+        task_c.smolvla_smoothing_settings({"joint_smoothing": "causal_5hz", "swap_blend_steps": 4})
+    with pytest.raises(ValueError):
+        task_c.smolvla_smoothing_settings({"joint_smoothing": "unknown"})
+    with pytest.raises(ValueError):
+        task_c.smolvla_smoothing_settings({"swap_blend_steps": -1})
+
+    assert task_c.smolvla_noise_scale({}) == 1.0
+    assert task_c.smolvla_noise_scale({"noise_scale": 0}) == 0.0
+    assert task_c.smolvla_noise_scale({"noise_scale": 0.25}) == 0.25
+    for bad in (-0.1, 1.1, float("nan"), "0.0"):
+        with pytest.raises(ValueError):
+            task_c.smolvla_noise_scale({"noise_scale": bad})
+
+    assert task_c.smolvla_compile_mode({}) is None
+    assert task_c.smolvla_compile_mode({"compile_mode": "default"}) == "default"
+    assert task_c.smolvla_compile_mode({"compile_mode": "reduce-overhead"}) == "reduce-overhead"
+    with pytest.raises(ValueError):
+        task_c.smolvla_compile_mode({"compile_mode": "max-autotune"})
+
+
+def test_chunk_smoother_zero_phase_has_zero_ramp_lag_and_c1_blend_is_monotonic():
+    from piper_policy.smolvla_execution import ChunkSmootherPlan
+
+    t = np.arange(50, dtype=np.float64)
+    ramp = np.stack([0.01 * t, -0.005 * t, 0.008 * t], axis=-1)
+    jitter = 0.01 * ((-1.0) ** t)[:, None]
+
+    # Zero-phase 5Hz preserves a linear ramp with zero lag and crushes high-frequency jitter
+    plan_zp = ChunkSmootherPlan(np.zeros(3), zero_phase=True, blend_steps=4)
+    out_ramp = plan_zp.publish(ramp, origin_tick=0, publication_tick=6)
+    assert np.allclose(out_ramp[6:44], ramp[6:44], atol=1e-4)
+    plan_jit = ChunkSmootherPlan(np.zeros(3), zero_phase=True, blend_steps=0)
+    out_jit = plan_jit.publish(ramp + jitter, origin_tick=0, publication_tick=0)
+    raw_d2 = float(np.sqrt(np.mean(np.diff(ramp + jitter, n=2, axis=0) ** 2)))
+    out_d2 = float(np.sqrt(np.mean(np.diff(out_jit, n=2, axis=0) ** 2)))
+    assert out_d2 < raw_d2 * 0.1
+
+    # C1 smoothstep blend smoothly bridges a step jump across exactly blend_steps=4 ticks
+    plan_c1 = ChunkSmootherPlan(np.zeros(3), zero_phase=False, blend_steps=4)
+    c1 = np.zeros((50, 3), dtype=np.float64)
+    c2 = np.ones((50, 3), dtype=np.float64)
+    plan_c1.publish(c1, origin_tick=0, publication_tick=6)
+    blended = plan_c1.publish(c2, origin_tick=8, publication_tick=14)
+    # start = 14 - 8 = 6; indices 6..9 follow smoothstep 3u^2 - 2u^3 for u=0.2,0.4,0.6,0.8
+    expected_weights = [3 * (u**2) - 2 * (u**3) for u in (0.2, 0.4, 0.6, 0.8)]
+    np.testing.assert_allclose(blended[6:10, 0], expected_weights, atol=1e-12)
+    np.testing.assert_allclose(blended[10:, 0], 1.0, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "smoothing,blend,expected_transform",
+    [
+        ("none", 4, "c1_blend_4_joints"),
+        ("zero_phase_5hz", 4, "zero_phase_5hz_c1_blend_4_joints"),
+    ],
+)
+def test_async_relative_smolvla_combo_a_and_b_zero_lag_prefix(
+    smoothing, blend, expected_transform
+):
+    class FakeRelativePredictor:
+        is_relative_action = True
+
+        def __init__(self):
+            self.model = NS(reset=lambda: None)
+            self.seen_prefixes = []
+
+        def configure_rtc(self, *args, **kwargs):
+            pass
+
+        def encode_execution_actions(self, actions, *, anchor_state=None):
+            assert anchor_state is not None
+            return np.asarray(actions, dtype=np.float32) - np.asarray(anchor_state, dtype=np.float32)
+
+        def predict_chunk(self, image, state, **kwargs):
+            if kwargs.get("previous_model_actions") is not None:
+                self.seen_prefixes.append(kwargs["previous_model_actions"].copy())
+            t = np.arange(50, dtype=np.float32)
+            act = np.asarray(state, dtype=np.float32)[None, :] + 0.004 * t[:, None]
+            return ActionChunk(act, act - state, None, act.copy(), act - state)
+
+    pred = FakeRelativePredictor()
+    now = [0.0]
+    exec_ = AsyncSmolVLAExecutor(
+        pred,
+        request_stride=8,
+        joint_lowpass=False,
+        joint_smoothing=smoothing,
+        swap_blend_steps=blend,
+        clock=lambda: now[0],
+        action_dim=3,
+        rtc_num_steps=5,
+        rtc_initial_delay=7,
+    )
+    img = np.zeros((16, 16, 3), dtype=np.uint8)
+    s0 = np.array([0.1, 1.2, -0.9], dtype=np.float32)
+    exec_.execution_chunk(img, s0, 1, observed_monotonic_s=0.0)
+    exec_.worker.future.result()
+    now[0] = 0.02 * 6
+    chunk, idx, changed = exec_.execution_chunk(img, s0, 2, observed_monotonic_s=now[0])
+    assert changed and idx == 6
+    target = exec_.select_target(chunk, chunk_index=idx, new_chunk=changed)
+    assert exec_.target_transform == expected_transform
+    # Zero lag on a linear ramp: target matches raw chunk[6] accurately
+    np.testing.assert_allclose(target, chunk[6], atol=1e-6)
+    # Trigger next request at tick 8 and confirm unlagged prefix length = 42
+    now[0] = 0.02 * 8
+    s1 = s0 + 0.004 * 8
+    exec_.execution_chunk(img, s1, 3, observed_monotonic_s=now[0])
+    exec_.worker.future.result()
+    assert len(pred.seen_prefixes) == 1 and pred.seen_prefixes[0].shape == (42, 3)
+    np.testing.assert_allclose(pred.seen_prefixes[0][0], np.zeros(3), atol=1e-5)
+    exec_.reset_execution()
+
+
+def test_predictor_configure_noise_scale_and_compile_validation():
+    from piper_policy.smolvla import SmolVLAChunkPredictor
+
+    p = SmolVLAChunkPredictor.__new__(SmolVLAChunkPredictor)
+    p.noise_scale = 1.0
+    p.compile_mode = None
+    p._compiled_originals = None
+    p.model = NS(model=NS(embed_prefix=lambda *a: a, denoise_step=lambda *a: a))
+    p.configure_noise_scale(0.0)
+    assert p.noise_scale == 0.0
+    p.configure_noise_scale(0.5)
+    assert p.noise_scale == 0.5
+    with pytest.raises(ValueError):
+        p.configure_noise_scale(-0.1)
+    with pytest.raises(ValueError):
+        p.configure_compile("max-autotune")
+    p.configure_compile(None)
+    assert p.compile_mode is None

@@ -13,8 +13,11 @@ from .task_c import (
     POSITION,
     act_execution_settings,
     select_task,
+    smolvla_compile_mode,
     smolvla_joint_lowpass,
+    smolvla_noise_scale,
     smolvla_rtc_settings,
+    smolvla_smoothing_settings,
     text_field,
 )
 
@@ -151,10 +154,20 @@ def prepare_policy(config, selected, directory):
     else:
         stride, num_steps, initial_delay = smolvla_rtc_settings(policy)
         joint_lowpass = smolvla_joint_lowpass(policy)
+        joint_smoothing, swap_blend_steps = smolvla_smoothing_settings(policy)
+        noise_scale = smolvla_noise_scale(policy)
+        compile_mode = smolvla_compile_mode(policy)
+        if noise_scale != 1.0 or hasattr(predictor, "configure_noise_scale"):
+            predictor.configure_noise_scale(noise_scale)
+        if compile_mode is not None:
+            print(f"正在启用严格 FP32 torch.compile({compile_mode}) 并预热。", flush=True)
+            predictor.configure_compile(compile_mode)
         executor = AsyncSmolVLAExecutor(
             predictor,
             request_stride=stride,
             joint_lowpass=joint_lowpass,
+            joint_smoothing=joint_smoothing,
+            swap_blend_steps=swap_blend_steps,
             action_dim=axes,
             rtc_num_steps=num_steps,
             rtc_initial_delay=initial_delay,
@@ -327,13 +340,19 @@ def execute(config_path, mode, output, *, safety_path=None):
                 }
             else:
                 stride, num_steps, initial_delay = smolvla_rtc_settings(policy)
-                joint_lowpass = smolvla_joint_lowpass(policy)
+                joint_smoothing, swap_blend_steps = smolvla_smoothing_settings(policy)
+                noise_scale = smolvla_noise_scale(policy)
+                compile_mode = smolvla_compile_mode(policy)
                 recipe = {
                     **EXECUTION_RECIPE,
                     "request_stride": stride,
                     "denoising_steps": num_steps,
                     "initial_delay_ticks": initial_delay,
-                    "joint_lowpass": joint_lowpass,
+                    "joint_lowpass": joint_smoothing != "none",
+                    "joint_smoothing": joint_smoothing,
+                    "swap_blend_steps": swap_blend_steps,
+                    "noise_scale": noise_scale,
+                    "compile_mode": compile_mode,
                     "seed": 42,
                 }
             report.update(

@@ -160,10 +160,26 @@ def verify_rtc_reference(executor, reference, safety, *, fixed_wrist_rad=None):
             execution, reference["expected_rtc_execution_chunks"][i], f"{i} projected RTC"
         )
         checked_execution = execution
-        if getattr(executor, "joint_lowpass", False):
+        smoothing = getattr(
+            executor,
+            "joint_smoothing",
+            "causal_5hz" if getattr(executor, "joint_lowpass", False) else "none",
+        )
+        blend = getattr(executor, "swap_blend_steps", 0)
+        if smoothing == "causal_5hz":
             from piper_policy.smolvla_execution import JointLowPassPlan
 
             checked_execution = JointLowPassPlan(policy_state).publish(second.actions, 0, 0)
+        elif smoothing == "zero_phase_5hz" or blend > 0:
+            from piper_policy.smolvla_execution import ChunkSmootherPlan
+
+            plan = ChunkSmootherPlan(
+                policy_state, zero_phase=smoothing == "zero_phase_5hz", blend_steps=blend
+            )
+            plan.publish(first.actions, 0, 0)
+            checked_execution = plan.publish(
+                second.actions, executor.n_action_steps, executor.n_action_steps
+            )
         rejected = []
         previous = state
         for step, target in enumerate(checked_execution):
