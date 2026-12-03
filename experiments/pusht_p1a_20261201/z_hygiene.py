@@ -122,3 +122,80 @@ def compute_z_hygiene_multipliers(raw, z_cfg: dict | None):
         kept_nonzero_frames=int((mult > 0).sum()),
     )
     return mult, summary
+
+
+def apply_action_z_floor(raw, floor_cfg: dict | None):
+    """Smoothly lift low-Z training action targets via exact 3x3 MDH IK while preserving (X, Y) and all states."""
+    if not floor_cfg or not floor_cfg.get("enable", True):
+        return None
+
+    geom_path = Path(floor_cfg["geometry_npz"]).resolve(strict=True)
+    with np.load(geom_path, allow_pickle=False) as z:
+        mdh = z["mdh"]
+        wg = json.loads(str(z["workspace_geometry_json"]))
+        if "states" in z and "obs_xyz_mm" in z:
+            err = float(np.abs(mdh_fk_tip_xyz_mm(z["states"], mdh, wg) - z["obs_xyz_mm"]).max())
+            if err > 0.02:
+                raise RuntimeError(f"MDH FK geometry verification failed: max err {err:.4f} mm")
+
+    floor_mm = float(floor_cfg["floor_mm"])
+    softness_mm = float(floor_cfg.get("softness_mm", 1.5))
+    min_lift_mm = float(floor_cfg.get("min_lift_mm", 0.05))
+    if softness_mm <= 0.0:
+        raise ValueError(f"softness_mm must be positive, got {softness_mm}")
+
+    q_act = raw.actions[:, :3].astype(np.float64)
+    xyz_act = mdh_fk_tip_xyz_mm(q_act, mdh, wg)
+    z_orig = xyz_act[:, 2]
+    x_scaled = (floor_mm - z_orig) / softness_mm
+    sp = np.where(x_scaled > 30.0, x_scaled, np.log1p(np.exp(np.clip(x_scaled, -50.0, 30.0))))
+    z_tgt = z_orig + softness_mm * sp
+    mask = (z_tgt - z_orig) > min_lift_mm
+
+    q_new = q_act.copy()
+    max_ik_err = 0.0
+    if mask.any():
+        q_sub = q_act[mask].copy()
+        tgt_xyz = xyz_act[mask].copy()
+        tgt_xyz[:, 2] = z_tgt[mask]
+        eps = 1e-5
+        for _ in range(6):
+            cur = mdh_fk_tip_xyz_mm(q_sub, mdh, wg)
+            err_xyz = tgt_xyz - cur
+            max_ik_err = float(np.abs(err_xyz).max())
+            if max_ik_err < 1e-5:
+                break
+            jac = np.empty((len(q_sub), 3, 3), dtype=np.float64)
+            for j in range(3):
+                qp = q_sub.copy()
+                qp[:, j] += eps
+                jac[:, :, j] = (mdh_fk_tip_xyz_mm(qp, mdh, wg) - cur) / eps
+            q_sub += np.linalg.solve(jac, err_xyz[..., None])[..., 0]
+        cur = mdh_fk_tip_xyz_mm(q_sub, mdh, wg)
+        max_ik_err = float(np.abs(tgt_xyz - cur).max())
+        if max_ik_err > 1e-3:
+            raise RuntimeError(f"MDH IK action Z-floor failed to converge: max_err={max_ik_err:.6f} mm")
+        q_new[mask] = q_sub
+
+    # Fail-fast Piper standard J1-J3 joint bounds check
+    bounds = [(-2.618, 2.618), (0.0, 3.14159), (-2.967, 0.0)]
+    for j, (lo, hi) in enumerate(bounds):
+        if float(q_new[:, j].min()) < lo or float(q_new[:, j].max()) > hi:
+            raise RuntimeError(
+                f"Lifted joint_{j+1} out of bounds [{lo}, {hi}]: "
+                f"[{float(q_new[:, j].min()):.4f}, {float(q_new[:, j].max()):.4f}]"
+            )
+
+    raw.actions[:, :3] = q_new.astype(np.float32)
+    z_after = mdh_fk_tip_xyz_mm(raw.actions[:, :3], mdh, wg)[:, 2]
+    dq_deg = np.degrees(np.abs(q_new - q_act))
+    return dict(
+        floor_mm=floor_mm,
+        softness_mm=softness_mm,
+        total_frames=int(len(z_orig)),
+        lifted_frames=int(mask.sum()),
+        z_orig_min_mm=round(float(z_orig.min()), 3),
+        z_new_min_mm=round(float(z_after.min()), 3),
+        max_ik_err_mm=round(max_ik_err, 6),
+        max_dq_deg=[round(float(dq_deg[:, j].max()), 4) for j in range(3)],
+    )

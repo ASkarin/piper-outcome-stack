@@ -29,7 +29,7 @@ from piper_policy.smolvla import (
     SmolVLAChunkPredictor,
     configure_vision_unfreeze,
 )
-from z_hygiene import compute_z_hygiene_multipliers
+from z_hygiene import apply_action_z_floor, compute_z_hygiene_multipliers
 
 
 def require(condition, message):
@@ -169,6 +169,9 @@ def run(spec):
     )
     if z_summary is not None:
         sampling_summary["z_hygiene"] = z_summary
+    action_floor_summary = apply_action_z_floor(raw, spec.get("action_z_floor"))
+    if action_floor_summary is not None:
+        sampling_summary["action_z_floor"] = action_floor_summary
     require(
         len({(x["source_session"], x["source_episode"]) for x in development.lineage})
         == counts["development"],
