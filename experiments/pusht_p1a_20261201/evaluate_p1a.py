@@ -122,6 +122,7 @@ def evaluate_checkpoint(
     *,
     checkpoint_override: Path | None = None,
     replay_npz: Path | None = None,
+    rej_replay_npz: Path | None = None,
     num_steps: int = 5,
     noise_scale: float = 0.0,
     rtc_stride: int = 10,
@@ -334,6 +335,34 @@ def evaluate_checkpoint(
                     )
                 replay_summary[tag] = entry
 
+        # 4b. 2026-12-02 7mm rejection replay diagnostics
+        rej_replay_summary = None
+        if rej_replay_npz is not None and rej_replay_npz.exists() and mdh is not None:
+            with np.load(rej_replay_npz, allow_pickle=False) as rjz:
+                rj_imgs, rj_states, rj_labels = rjz["images"], rjz["states"], rjz["labels"]
+            rj_preds = np.stack(
+                [
+                    predict_raw(im, q, 42 + i)
+                    for i, (im, q) in enumerate(zip(rj_imgs, rj_states, strict=True))
+                ]
+            )
+            rj_xyz = mdh_fk_tip_xyz_mm(rj_preds, mdh, wg)
+            z20 = rj_xyz[:, :20, 2]
+            is_s01 = np.array(["start-01" in str(lbl) for lbl in rj_labels])
+            z_s01 = z20[is_s01]
+            z_s03 = z20[~is_s01]
+            rej_replay_summary = dict(
+                all_z_min_mm=round(float(z20.min()), 2),
+                all_lt_7mm_steps=int((z20 < 7.0).sum()),
+                all_lt_10mm_steps=int((z20 < 10.0).sum()),
+                s01_z_min_mm=round(float(z_s01.min()), 2),
+                s01_z_median_mm=round(float(np.median(z_s01)), 2),
+                s01_lt_7mm_steps=int((z_s01 < 7.0).sum()),
+                s01_lt_10mm_steps=int((z_s01 < 10.0).sum()),
+                s03_z_min_mm=round(float(z_s03.min()), 2) if z_s03.size else None,
+                s03_lt_7mm_steps=int((z_s03 < 7.0).sum()) if z_s03.size else 0,
+            )
+
         # 5. Export 20-sample eager strict FP32 reference.npz
         firsts, seconds, projected = [], [], []
         if export_reference:
@@ -409,6 +438,7 @@ def evaluate_checkpoint(
         low_fk=low_fk,
         high_fk=high_fk,
         real_replay_20261201=replay_summary,
+        rej_replay_20261202=rej_replay_summary,
         wall_seconds=round(time.monotonic() - t0, 2),
         device=torch.cuda.get_device_name(),
         reference_counts=dict(Counter(ref["start_ids"].tolist())) if export_reference else None,
@@ -426,6 +456,7 @@ if __name__ == "__main__":
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--checkpoint", type=Path, default=None)
     p.add_argument("--replay-npz", type=Path, default=None)
+    p.add_argument("--rej-replay-npz", type=Path, default=None)
     p.add_argument("--num-steps", type=int, default=5)
     p.add_argument("--noise-scale", type=float, default=0.0)
     p.add_argument("--rtc-stride", type=int, default=10)
@@ -442,6 +473,7 @@ if __name__ == "__main__":
         a.output,
         checkpoint_override=a.checkpoint,
         replay_npz=a.replay_npz,
+        rej_replay_npz=a.rej_replay_npz,
         num_steps=a.num_steps,
         noise_scale=a.noise_scale,
         rtc_stride=a.rtc_stride,

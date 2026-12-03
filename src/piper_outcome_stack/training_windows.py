@@ -53,6 +53,7 @@ def pusht_clean_tail_weights(
     final_still_weight=0.25,
     boost_sessions=None,
     boost_cell_fraction=None,
+    frame_multipliers=None,
 ):
     """Balance cells/demos while removing slow middle-pause tails and boosting final withdrawal."""
     demo_segments = defaultdict(list)
@@ -80,6 +81,14 @@ def pusht_clean_tail_weights(
     states_deg = np.degrees(raw.states[:, :active_axes].astype(np.float64))
     actions_deg = np.degrees(raw.actions[:, :active_axes].astype(np.float64))
     multipliers = np.ones(len(raw), dtype=np.float64)
+    if frame_multipliers is not None:
+        ext = np.asarray(frame_multipliers, dtype=np.float64)
+        require(
+            ext.shape == (len(raw),) and bool(np.isfinite(ext).all()) and bool((ext >= 0.0).all()),
+            "frame_multipliers must be a finite nonnegative 1D array matching len(raw)",
+        )
+    else:
+        ext = None
     stats = {
         "middle_segments": 0,
         "final_segments": 0,
@@ -111,6 +120,8 @@ def pusht_clean_tail_weights(
                     elif disp >= final_tail_min_motion_deg:
                         multipliers[i] = float(final_withdrawal_boost)
                         stats["boosted_final_active_frames"] += 1
+    if ext is not None:
+        multipliers *= ext
     weights = torch.zeros(len(raw), dtype=torch.float64)
     cells_summary = []
     for (task, layout), demos in sorted(cells.items()):

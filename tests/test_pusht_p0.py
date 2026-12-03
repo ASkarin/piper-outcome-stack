@@ -590,6 +590,17 @@ def test_pusht_clean_tail_weights_session_group_boosting():
     )
     assert abs(rec_mass - 0.35) < 1e-10
     assert summary["cells"][0]["boost_demos"] == 1 and summary["cells"][0]["base_demos"] == 4
+    fm = np.ones(len(raw_obj), dtype=np.float64)
+    fm[:10] = 0.0
+    w2, _ = pusht_clean_tail_weights(
+        raw_obj,
+        expected_demos=10,
+        expected_cells=2,
+        boost_sessions=["rec"],
+        boost_cell_fraction=0.35,
+        frame_multipliers=fm,
+    )
+    assert float(w2[:10].sum()) == 0.0 and abs(float(w2.sum()) - 1.0) < 1e-10
     with pytest.raises(RuntimeError):
         pusht_clean_tail_weights(
             raw_obj, expected_demos=10, expected_cells=2, boost_sessions=["missing"], boost_cell_fraction=0.35

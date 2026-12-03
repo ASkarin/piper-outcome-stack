@@ -26,6 +26,7 @@ from piper_outcome_stack.training_windows import pusht_clean_tail_weights, sampl
 from piper_policy.policy_execution import ACTChunkPredictor
 from piper_policy.smolvla import IMAGE_FEATURE
 from piper_policy.training import act_processors, register_act_factory
+from z_hygiene import compute_z_hygiene_multipliers
 
 
 def require(condition, message):
@@ -70,6 +71,7 @@ def run(spec):
     raw, development = make_views(spec, image_transform=jitter)
     counts = spec["demonstrations"]
     tail_cfg = spec.get("clean_tail_sampling", {})
+    z_mult, z_summary = compute_z_hygiene_multipliers(raw, spec.get("z_hygiene"))
     weights, sampling_summary = pusht_clean_tail_weights(
         raw,
         counts["train"],
@@ -82,7 +84,10 @@ def run(spec):
         final_still_weight=float(tail_cfg.get("final_still_weight", 0.25)),
         boost_sessions=tail_cfg.get("boost_sessions"),
         boost_cell_fraction=tail_cfg.get("boost_cell_fraction"),
+        frame_multipliers=z_mult,
     )
+    if z_summary is not None:
+        sampling_summary["z_hygiene"] = z_summary
     dev_ids = {(r["source_session"], r["source_episode"]) for r in development.lineage}
     require(len(dev_ids) == counts["development"], "original development demonstration count differs")
     horizon = spec["input_contract"]["chunk_size"]
