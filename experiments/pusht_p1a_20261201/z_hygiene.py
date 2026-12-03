@@ -199,3 +199,101 @@ def apply_action_z_floor(raw, floor_cfg: dict | None):
         max_ik_err_mm=round(max_ik_err, 6),
         max_dq_deg=[round(float(dq_deg[:, j].max()), 4) for j in range(3)],
     )
+
+
+def reproject_sessions_to_a_wrist(raw, reproj_cfg: dict | None):
+    """Reproject recorded 6-DOF (states, actions) of offset-wrist sessions onto exact FIXED_WRIST_A tip XYZ."""
+    if not reproj_cfg or not reproj_cfg.get("enable", True):
+        return None
+    import pandas as pd
+
+    sessions = set(reproj_cfg.get("sessions") or [])
+    if not sessions:
+        return None
+
+    geom_path = Path(reproj_cfg["geometry_npz"]).resolve(strict=True)
+    with np.load(geom_path, allow_pickle=False) as z:
+        mdh = z["mdh"]
+        wg = json.loads(str(z["workspace_geometry_json"]))
+        if "states" in z and "obs_xyz_mm" in z:
+            err = float(np.abs(mdh_fk_tip_xyz_mm(z["states"], mdh, wg) - z["obs_xyz_mm"]).max())
+            if err > 0.02:
+                raise RuntimeError(f"MDH FK geometry verification failed: max err {err:.4f} mm")
+
+    target_mask = np.zeros(len(raw), dtype=bool)
+    for s, e, prov in zip(raw.starts, raw.ends, raw.lineage, strict=True):
+        if prov["source_session"] in sessions:
+            target_mask[s:e] = True
+    n_target = int(target_mask.sum())
+    if n_target == 0:
+        raise RuntimeError(f"reproject_sessions_to_a_wrist matched 0 frames for sessions {sorted(sessions)}")
+
+    def solve_ik_3x3(q3_init: np.ndarray, target_xyz: np.ndarray):
+        q_sub = q3_init.astype(np.float64).copy()
+        eps = 1e-5
+        max_err = 0.0
+        for _ in range(8):
+            cur = mdh_fk_tip_xyz_mm(q_sub, mdh, wg)
+            err_xyz = target_xyz - cur
+            max_err = float(np.abs(err_xyz).max())
+            if max_err < 1e-5:
+                break
+            jac = np.empty((len(q_sub), 3, 3), dtype=np.float64)
+            for j in range(3):
+                qp = q_sub.copy()
+                qp[:, j] += eps
+                jac[:, :, j] = (mdh_fk_tip_xyz_mm(qp, mdh, wg) - cur) / eps
+            q_sub += np.linalg.solve(jac, err_xyz[..., None])[..., 0]
+        max_err = float(np.abs(target_xyz - mdh_fk_tip_xyz_mm(q_sub, mdh, wg)).max())
+        if max_err > 1e-3:
+            raise RuntimeError(f"A-wrist IK reprojection failed to converge: max_err={max_err:.6f} mm")
+        bounds = [(-2.618, 2.618), (0.0, 3.14159), (-2.967, 0.0)]
+        for j, (lo, hi) in enumerate(bounds):
+            if float(q_sub[:, j].min()) < lo or float(q_sub[:, j].max()) > hi:
+                raise RuntimeError(
+                    f"Reprojected joint_{j+1} out of bounds [{lo}, {hi}]: "
+                    f"[{float(q_sub[:, j].min()):.4f}, {float(q_sub[:, j].max()):.4f}]"
+                )
+        return q_sub, max_err
+
+    max_st_err, max_ac_err = 0.0, 0.0
+    max_dq_st = np.zeros(3, dtype=np.float64)
+    part_start = 0
+    reprojected_count = 0
+    for (base, ids), part_end in zip(raw.parts, raw.part_ends, strict=True):
+        local_mask = target_mask[part_start:part_end]
+        if local_mask.any():
+            root = Path(base.root)
+            table = pd.concat(
+                [
+                    pd.read_parquet(path, columns=["index", "observation.state", "action"])
+                    for path in sorted((root / "data").rglob("*.parquet"))
+                ],
+                ignore_index=True,
+            ).sort_values("index")
+            sel_ids = ids[local_mask]
+            q6_st = np.stack(table["observation.state"])[sel_ids, :6].astype(np.float64)
+            q6_ac = np.stack(table["action"])[sel_ids, :6].astype(np.float64)
+            xyz_st = mdh_fk_tip_xyz_mm(q6_st, mdh, wg)
+            xyz_ac = mdh_fk_tip_xyz_mm(q6_ac, mdh, wg)
+            q3_st_new, err_st = solve_ik_3x3(q6_st[:, :3], xyz_st)
+            q3_ac_new, err_ac = solve_ik_3x3(q6_ac[:, :3], xyz_ac)
+            max_st_err = max(max_st_err, err_st)
+            max_ac_err = max(max_ac_err, err_ac)
+            max_dq_st = np.maximum(max_dq_st, np.degrees(np.abs(q3_st_new - q6_st[:, :3])).max(axis=0))
+            global_idx = np.arange(part_start, part_end)[local_mask]
+            raw.states[global_idx, :3] = q3_st_new.astype(np.float32)
+            raw.actions[global_idx, :3] = q3_ac_new.astype(np.float32)
+            reprojected_count += int(local_mask.sum())
+        part_start = part_end
+
+    if reprojected_count != n_target:
+        raise RuntimeError(f"Reprojected {reprojected_count} != matched {n_target}")
+
+    return dict(
+        sessions=sorted(sessions),
+        reprojected_frames=reprojected_count,
+        max_state_ik_err_mm=round(max_st_err, 6),
+        max_action_ik_err_mm=round(max_ac_err, 6),
+        max_state_dq_deg=[round(float(x), 3) for x in max_dq_st],
+    )

@@ -53,6 +53,7 @@ def pusht_clean_tail_weights(
     final_still_weight=0.25,
     boost_sessions=None,
     boost_cell_fraction=None,
+    session_group_fractions=None,
     frame_multipliers=None,
 ):
     """Balance cells/demos while removing slow middle-pause tails and boosting final withdrawal."""
@@ -70,13 +71,33 @@ def pusht_clean_tail_weights(
         f"window demo/cell coverage differs: {len(demo_segments)}/{len(cells)}",
     )
     boost_set = set(boost_sessions) if boost_sessions else None
-    if boost_set is not None or boost_cell_fraction is not None:
+    if session_group_fractions is not None:
         require(
-            boost_set is not None
-            and boost_cell_fraction is not None
-            and 0.0 < float(boost_cell_fraction) < 1.0,
-            "boost_sessions requires boost_cell_fraction strictly in (0, 1)",
+            boost_set is None and boost_cell_fraction is None,
+            "session_group_fractions cannot be combined with boost_sessions/boost_cell_fraction",
         )
+        parsed_groups = []
+        seen_sessions = set()
+        total_group_frac = 0.0
+        for g in session_group_fractions:
+            g_name = str(g["name"])
+            g_sess = set(g["sessions"])
+            g_frac = float(g["fraction"])
+            require(bool(g_sess) and 0.0 < g_frac < 1.0, f"invalid session group: {g}")
+            require(not (seen_sessions & g_sess), f"overlapping sessions across groups: {g_name}")
+            seen_sessions.update(g_sess)
+            total_group_frac += g_frac
+            parsed_groups.append((g_name, g_sess, g_frac))
+        require(0.0 < total_group_frac < 1.0, f"sum of group fractions must be in (0, 1): {total_group_frac}")
+    else:
+        parsed_groups = None
+        if boost_set is not None or boost_cell_fraction is not None:
+            require(
+                boost_set is not None
+                and boost_cell_fraction is not None
+                and 0.0 < float(boost_cell_fraction) < 1.0,
+                "boost_sessions requires boost_cell_fraction strictly in (0, 1)",
+            )
     active_axes = min(3, raw.actions.shape[1])
     states_deg = np.degrees(raw.states[:, :active_axes].astype(np.float64))
     actions_deg = np.degrees(raw.actions[:, :active_axes].astype(np.float64))
@@ -126,7 +147,30 @@ def pusht_clean_tail_weights(
     cells_summary = []
     for (task, layout), demos in sorted(cells.items()):
         cell_mass = 1.0 / len(cells)
-        if boost_set is None:
+        if parsed_groups is not None:
+            demo_masses = {}
+            assigned = set()
+            group_info = {}
+            used_frac = 0.0
+            for g_name, g_sess, g_frac in parsed_groups:
+                g_demos = [demo for demo in demos if demo[0] in g_sess]
+                require(bool(g_demos), f"cell {(task, layout)} has no demos in group {g_name}")
+                for demo in g_demos:
+                    demo_masses[demo] = cell_mass * g_frac / len(g_demos)
+                    assigned.add(demo)
+                used_frac += g_frac
+                group_info[g_name] = dict(demos=len(g_demos), probability=cell_mass * g_frac)
+            base = [demo for demo in demos if demo not in assigned]
+            require(bool(base), f"cell {(task, layout)} has no base demos outside session groups")
+            base_frac = 1.0 - used_frac
+            for demo in base:
+                demo_masses[demo] = cell_mass * base_frac / len(base)
+            cell_extra = dict(
+                groups=group_info,
+                base_demos=len(base),
+                base_probability=cell_mass * base_frac,
+            )
+        elif boost_set is None:
             demo_masses = {demo: cell_mass / len(demos) for demo in demos}
             cell_extra = {}
         else:
@@ -176,6 +220,7 @@ def pusht_clean_tail_weights(
             final_still_weight=final_still_weight,
             boost_sessions=sorted(boost_set) if boost_set is not None else None,
             boost_cell_fraction=float(boost_cell_fraction) if boost_cell_fraction is not None else None,
+            session_group_fractions=session_group_fractions,
         ),
         **stats,
     )

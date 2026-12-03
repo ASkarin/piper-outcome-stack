@@ -29,7 +29,11 @@ from piper_policy.smolvla import (
     SmolVLAChunkPredictor,
     configure_vision_unfreeze,
 )
-from z_hygiene import apply_action_z_floor, compute_z_hygiene_multipliers
+from z_hygiene import (
+    apply_action_z_floor,
+    compute_z_hygiene_multipliers,
+    reproject_sessions_to_a_wrist,
+)
 
 
 def require(condition, message):
@@ -150,6 +154,7 @@ def run(spec):
     torch.set_num_threads(4)
     jitter = build_image_transform(spec.get("photometric_jitter"))
     raw, development = make_views(spec, image_transform=jitter)
+    reproj_summary = reproject_sessions_to_a_wrist(raw, spec.get("reproject_to_a_wrist"))
     counts = spec["demonstrations"]
     tail_cfg = spec.get("clean_tail_sampling", {})
     z_mult, z_summary = compute_z_hygiene_multipliers(raw, spec.get("z_hygiene"))
@@ -165,8 +170,11 @@ def run(spec):
         final_still_weight=float(tail_cfg.get("final_still_weight", 0.25)),
         boost_sessions=tail_cfg.get("boost_sessions"),
         boost_cell_fraction=tail_cfg.get("boost_cell_fraction"),
+        session_group_fractions=tail_cfg.get("session_group_fractions"),
         frame_multipliers=z_mult,
     )
+    if reproj_summary is not None:
+        sampling_summary["reproject_to_a_wrist"] = reproj_summary
     if z_summary is not None:
         sampling_summary["z_hygiene"] = z_summary
     action_floor_summary = apply_action_z_floor(raw, spec.get("action_z_floor"))

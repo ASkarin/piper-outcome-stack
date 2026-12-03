@@ -123,6 +123,7 @@ def evaluate_checkpoint(
     checkpoint_override: Path | None = None,
     replay_npz: Path | None = None,
     rej_replay_npz: Path | None = None,
+    hover_replay_npz: Path | None = None,
     num_steps: int = 5,
     noise_scale: float = 0.0,
     rtc_stride: int = 10,
@@ -363,6 +364,32 @@ def evaluate_checkpoint(
                 s03_lt_7mm_steps=int((z_s03 < 7.0).sum()) if z_s03.size else 0,
             )
 
+        # 4c. 2026-12-03 near-G hover-stall replay diagnostics
+        hover_replay_summary = None
+        if hover_replay_npz is not None and hover_replay_npz.exists() and mdh is not None:
+            with np.load(hover_replay_npz, allow_pickle=False) as hvz:
+                hv_imgs, hv_states, hv_obs = hvz["images"], hvz["states"], hvz["obs_xyz_mm"]
+            hv_preds = np.stack(
+                [
+                    predict_raw(im, q, 42 + i)
+                    for i, (im, q) in enumerate(zip(hv_imgs, hv_states, strict=True))
+                ]
+            )
+            hv_xyz = mdh_fk_tip_xyz_mm(hv_preds, mdh, wg)
+            hz = hv_xyz[:, :, 2]  # (N, 50)
+            frame_min = hz.min(axis=1)
+            obs_z = hv_obs[:, 2]
+            hover_replay_summary = dict(
+                frames=int(len(hz)),
+                lt_7mm_steps=int((hz < 7.0).sum()),
+                z_min_mm=round(float(hz.min()), 2),
+                min_z_median_mm=round(float(np.median(frame_min)), 2),
+                end_z_median_mm=round(float(np.median(hz[:, -1])), 2),
+                delta_z_min_median_mm=round(float(np.median(frame_min - obs_z)), 2),
+                descend_lt22_frames=int((frame_min < 22.0).sum()),
+                descend_lt20_frames=int((frame_min < 20.0).sum()),
+            )
+
         # 5. Export 20-sample eager strict FP32 reference.npz
         firsts, seconds, projected = [], [], []
         if export_reference:
@@ -439,6 +466,7 @@ def evaluate_checkpoint(
         high_fk=high_fk,
         real_replay_20261201=replay_summary,
         rej_replay_20261202=rej_replay_summary,
+        hover_replay_20261203=hover_replay_summary,
         wall_seconds=round(time.monotonic() - t0, 2),
         device=torch.cuda.get_device_name(),
         reference_counts=dict(Counter(ref["start_ids"].tolist())) if export_reference else None,
@@ -457,6 +485,7 @@ if __name__ == "__main__":
     p.add_argument("--checkpoint", type=Path, default=None)
     p.add_argument("--replay-npz", type=Path, default=None)
     p.add_argument("--rej-replay-npz", type=Path, default=None)
+    p.add_argument("--hover-replay-npz", type=Path, default=None)
     p.add_argument("--num-steps", type=int, default=5)
     p.add_argument("--noise-scale", type=float, default=0.0)
     p.add_argument("--rtc-stride", type=int, default=10)
@@ -474,6 +503,7 @@ if __name__ == "__main__":
         checkpoint_override=a.checkpoint,
         replay_npz=a.replay_npz,
         rej_replay_npz=a.rej_replay_npz,
+        hover_replay_npz=a.hover_replay_npz,
         num_steps=a.num_steps,
         noise_scale=a.noise_scale,
         rtc_stride=a.rtc_stride,
