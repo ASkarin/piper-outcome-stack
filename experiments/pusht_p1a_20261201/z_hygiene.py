@@ -297,3 +297,174 @@ def reproject_sessions_to_a_wrist(raw, reproj_cfg: dict | None):
         max_action_ik_err_mm=round(max_ac_err, 6),
         max_state_dq_deg=[round(float(x), 3) for x in max_dq_st],
     )
+
+
+def compute_hover_descent_multipliers(raw, cfg: dict | None):
+    """Build strictly positive per-frame multipliers that boost native hover-to-push descents and gently downweight flat high-Z skims."""
+    if not cfg or not cfg.get("enable", True):
+        return None, None
+
+    geom_path = Path(cfg["geometry_npz"]).resolve(strict=True)
+    with np.load(geom_path, allow_pickle=False) as z:
+        mdh = z["mdh"]
+        wg = json.loads(str(z["workspace_geometry_json"]))
+        if "states" in z and "obs_xyz_mm" in z:
+            err = float(np.abs(mdh_fk_tip_xyz_mm(z["states"], mdh, wg) - z["obs_xyz_mm"]).max())
+            if err > 0.02:
+                raise RuntimeError(f"MDH FK geometry verification failed: max err {err:.4f} mm")
+
+    descent_z_lo, descent_z_hi = [float(x) for x in cfg.get("descent_obs_z_range_mm", [24.0, 45.0])]
+    descent_target_min = float(cfg.get("descent_target_z_min_mm", 20.0))
+    descent_min_drop = float(cfg.get("descent_min_drop_mm", 4.0))
+    descent_boost = float(cfg.get("descent_boost", 4.0))
+    horizon = int(cfg.get("chunk_horizon", 50))
+
+    skim_sessions = set(cfg.get("skim_sessions") or [])
+    skim_lo, skim_hi = [float(x) for x in cfg.get("skim_obs_z_range_mm", [24.0, 34.0])]
+    skim_max_abs_dz = float(cfg.get("skim_max_abs_dz_mm", 4.0))
+    skim_min_fut_z = float(cfg.get("skim_min_fut_z_mm", 22.0))
+    skim_weight = float(cfg.get("skim_weight", 0.4))
+    if descent_boost < 1.0 or not (0.0 < skim_weight <= 1.0):
+        raise ValueError(
+            f"Invalid hover_descent_reweight params: descent_boost={descent_boost}, skim_weight={skim_weight}"
+        )
+
+    st_z = mdh_fk_tip_xyz_mm(raw.states[:, :3], mdh, wg)[:, 2]
+    ac_z = mdh_fk_tip_xyz_mm(raw.actions[:, :3], mdh, wg)[:, 2]
+
+    demo_last_seg = {}
+    for seg_i, prov in enumerate(raw.lineage):
+        demo_last_seg[(prov["source_session"], prov["source_episode"])] = seg_i
+    final_segs = set(demo_last_seg.values())
+
+    mult = np.ones(len(raw), dtype=np.float64)
+    boosted_descent = 0
+    downweighted_skim = 0
+    for seg_i, (start, end, prov) in enumerate(zip(raw.starts, raw.ends, raw.lineage, strict=True)):
+        if seg_i in final_segs:
+            continue
+        is_skim_sess = prov["source_session"] in skim_sessions
+        for i in range(start, end):
+            z0 = float(st_z[i])
+            if not (descent_z_lo <= z0 <= descent_z_hi or (is_skim_sess and skim_lo <= z0 <= skim_hi)):
+                continue
+            hi = min(end, i + horizon)
+            zf = ac_z[i:hi]
+            zmin = float(zf.min())
+            dz_end = float(zf[-1] - z0)
+            if descent_z_lo <= z0 <= descent_z_hi and zmin < descent_target_min and dz_end < -descent_min_drop:
+                mult[i] = descent_boost
+                boosted_descent += 1
+            elif (
+                is_skim_sess
+                and skim_weight < 1.0
+                and skim_lo <= z0 <= skim_hi
+                and abs(dz_end) < skim_max_abs_dz
+                and zmin >= skim_min_fut_z
+            ):
+                mult[i] = skim_weight
+                downweighted_skim += 1
+
+    return mult, dict(
+        descent_obs_z_range_mm=[descent_z_lo, descent_z_hi],
+        descent_target_z_min_mm=descent_target_min,
+        descent_min_drop_mm=descent_min_drop,
+        descent_boost=descent_boost,
+        skim_sessions=sorted(skim_sessions),
+        skim_obs_z_range_mm=[skim_lo, skim_hi],
+        skim_weight=skim_weight,
+        total_frames=len(raw),
+        boosted_descent_frames=boosted_descent,
+        downweighted_skim_frames=downweighted_skim,
+        zero_frames=int((mult <= 0.0).sum()),
+    )
+
+
+def apply_session_action_z_bump(raw, bump_cfg: dict | None):
+    """Apply a C-infinity Gaussian vertical shift to training action targets of specified sessions via exact 3x3 MDH IK (preserving X, Y and all states)."""
+    if not bump_cfg or not bump_cfg.get("enable", True):
+        return None
+
+    sessions = set(bump_cfg.get("sessions") or [])
+    if not sessions:
+        return None
+
+    geom_path = Path(bump_cfg["geometry_npz"]).resolve(strict=True)
+    with np.load(geom_path, allow_pickle=False) as z:
+        mdh = z["mdh"]
+        wg = json.loads(str(z["workspace_geometry_json"]))
+        if "states" in z and "obs_xyz_mm" in z:
+            err = float(np.abs(mdh_fk_tip_xyz_mm(z["states"], mdh, wg) - z["obs_xyz_mm"]).max())
+            if err > 0.02:
+                raise RuntimeError(f"MDH FK geometry verification failed: max err {err:.4f} mm")
+
+    delta_mm = float(bump_cfg["delta_mm"])
+    center_mm = float(bump_cfg["center_mm"])
+    sigma_mm = float(bump_cfg["sigma_mm"])
+    min_abs_shift = float(bump_cfg.get("min_abs_shift_mm", 0.05))
+    if sigma_mm <= 0.0:
+        raise ValueError(f"sigma_mm must be positive, got {sigma_mm}")
+
+    sess_mask = np.zeros(len(raw), dtype=bool)
+    for s, e, prov in zip(raw.starts, raw.ends, raw.lineage, strict=True):
+        if prov["source_session"] in sessions:
+            sess_mask[s:e] = True
+    if not sess_mask.any():
+        raise RuntimeError(f"apply_session_action_z_bump matched 0 frames for sessions {sorted(sessions)}")
+
+    q_act = raw.actions[:, :3].astype(np.float64)
+    xyz_act = mdh_fk_tip_xyz_mm(q_act, mdh, wg)
+    z_orig = xyz_act[:, 2]
+    shift = np.zeros(len(raw), dtype=np.float64)
+    shift[sess_mask] = delta_mm * np.exp(-0.5 * ((z_orig[sess_mask] - center_mm) / sigma_mm) ** 2)
+    mask = np.abs(shift) > min_abs_shift
+
+    q_new = q_act.copy()
+    max_ik_err = 0.0
+    if mask.any():
+        q_sub = q_act[mask].copy()
+        tgt_xyz = xyz_act[mask].copy()
+        tgt_xyz[:, 2] = z_orig[mask] + shift[mask]
+        eps = 1e-5
+        for _ in range(6):
+            cur = mdh_fk_tip_xyz_mm(q_sub, mdh, wg)
+            err_xyz = tgt_xyz - cur
+            max_ik_err = float(np.abs(err_xyz).max())
+            if max_ik_err < 1e-5:
+                break
+            jac = np.empty((len(q_sub), 3, 3), dtype=np.float64)
+            for j in range(3):
+                qp = q_sub.copy()
+                qp[:, j] += eps
+                jac[:, :, j] = (mdh_fk_tip_xyz_mm(qp, mdh, wg) - cur) / eps
+            q_sub += np.linalg.solve(jac, err_xyz[..., None])[..., 0]
+        cur = mdh_fk_tip_xyz_mm(q_sub, mdh, wg)
+        max_ik_err = float(np.abs(tgt_xyz - cur).max())
+        if max_ik_err > 1e-3:
+            raise RuntimeError(f"MDH IK action Z-bump failed to converge: max_err={max_ik_err:.6f} mm")
+        q_new[mask] = q_sub
+
+    bounds = [(-2.618, 2.618), (0.0, 3.14159), (-2.967, 0.0)]
+    for j, (lo, hi) in enumerate(bounds):
+        if float(q_new[:, j].min()) < lo or float(q_new[:, j].max()) > hi:
+            raise RuntimeError(
+                f"Bumped joint_{j+1} out of bounds [{lo}, {hi}]: "
+                f"[{float(q_new[:, j].min()):.4f}, {float(q_new[:, j].max()):.4f}]"
+            )
+
+    raw.actions[:, :3] = q_new.astype(np.float32)
+    z_after = mdh_fk_tip_xyz_mm(raw.actions[:, :3], mdh, wg)[:, 2]
+    dq_deg = np.degrees(np.abs(q_new - q_act))
+    return dict(
+        sessions=sorted(sessions),
+        delta_mm=delta_mm,
+        center_mm=center_mm,
+        sigma_mm=sigma_mm,
+        session_frames=int(sess_mask.sum()),
+        shifted_frames=int(mask.sum()),
+        session_z_orig_min_mm=round(float(z_orig[sess_mask].min()), 3),
+        session_z_new_min_mm=round(float(z_after[sess_mask].min()), 3),
+        max_abs_shift_mm=round(float(np.abs(shift).max()), 3),
+        max_ik_err_mm=round(max_ik_err, 6),
+        max_dq_deg=[round(float(dq_deg[:, j].max()), 4) for j in range(3)],
+    )

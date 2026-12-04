@@ -31,6 +31,8 @@ from piper_policy.smolvla import (
 )
 from z_hygiene import (
     apply_action_z_floor,
+    apply_session_action_z_bump,
+    compute_hover_descent_multipliers,
     compute_z_hygiene_multipliers,
     reproject_sessions_to_a_wrist,
 )
@@ -158,6 +160,11 @@ def run(spec):
     counts = spec["demonstrations"]
     tail_cfg = spec.get("clean_tail_sampling", {})
     z_mult, z_summary = compute_z_hygiene_multipliers(raw, spec.get("z_hygiene"))
+    hd_mult, hd_summary = compute_hover_descent_multipliers(raw, spec.get("hover_descent_reweight"))
+    if z_mult is not None and hd_mult is not None:
+        combined_mult = z_mult * hd_mult
+    else:
+        combined_mult = z_mult if z_mult is not None else hd_mult
     weights, sampling_summary = pusht_clean_tail_weights(
         raw,
         counts["train"],
@@ -171,12 +178,17 @@ def run(spec):
         boost_sessions=tail_cfg.get("boost_sessions"),
         boost_cell_fraction=tail_cfg.get("boost_cell_fraction"),
         session_group_fractions=tail_cfg.get("session_group_fractions"),
-        frame_multipliers=z_mult,
+        frame_multipliers=combined_mult,
     )
     if reproj_summary is not None:
         sampling_summary["reproject_to_a_wrist"] = reproj_summary
     if z_summary is not None:
         sampling_summary["z_hygiene"] = z_summary
+    if hd_summary is not None:
+        sampling_summary["hover_descent_reweight"] = hd_summary
+    action_bump_summary = apply_session_action_z_bump(raw, spec.get("action_z_bump"))
+    if action_bump_summary is not None:
+        sampling_summary["action_z_bump"] = action_bump_summary
     action_floor_summary = apply_action_z_floor(raw, spec.get("action_z_floor"))
     if action_floor_summary is not None:
         sampling_summary["action_z_floor"] = action_floor_summary
