@@ -80,9 +80,9 @@ def run(spec):
     if len(dev_ids) != counts["development"]:
         raise ValueError("original development demonstration count differs")
     horizon = spec["input_contract"]["chunk_size"]
-    relative = raw.actions[norm_indices[:, None] + np.arange(horizon)] - raw.states[
-        norm_indices, None, :
-    ]
+    relative = (
+        raw.actions[norm_indices[:, None] + np.arange(horizon)] - raw.states[norm_indices, None, :]
+    )
     axes = raw.actions.shape[-1]
     relative_stats = numeric_stats(relative.reshape(-1, axes))
     del relative

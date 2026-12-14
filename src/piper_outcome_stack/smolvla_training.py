@@ -38,7 +38,9 @@ def make_views(spec, *, image_transform=None):
     contract = spec.get("input_contract", {})
     action_dim = contract.get("action_dim", 7)
     if action_dim not in (3, 6, 7) or contract.get("state_dim", 7) != action_dim:
-        raise ValueError("PiPER training requires matching three-, six-, or seven-axis state and action")
+        raise ValueError(
+            "PiPER training requires matching three-, six-, or seven-axis state and action"
+        )
     train = RetainedDataset(
         spec["train_sources"],
         repo_id="local/smolvla-retained-train",

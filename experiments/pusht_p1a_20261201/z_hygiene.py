@@ -8,7 +8,9 @@ import numpy as np
 FIXED_WRIST_A = np.array([-0.037943, 0.590427, 0.029880], dtype=np.float64)
 
 
-def mdh_fk_tip_xyz_mm(q_rad: np.ndarray, mdh: np.ndarray, wg: dict, fixed_wrist=FIXED_WRIST_A) -> np.ndarray:
+def mdh_fk_tip_xyz_mm(
+    q_rad: np.ndarray, mdh: np.ndarray, wg: dict, fixed_wrist=FIXED_WRIST_A
+) -> np.ndarray:
     q = np.asarray(q_rad, dtype=np.float64)
     lead = q.shape[:-1]
     q_flat = q.reshape(-1, q.shape[-1])
@@ -103,7 +105,10 @@ def compute_z_hygiene_multipliers(raw, z_cfg: dict | None):
                     dropped_low += 1
             elif is_skim_sess and skim_weight < 1.0:
                 check_idx = min(end - 1, i + skim_horizon)
-                if skim_lo <= st_z[i] <= skim_hi and abs(ac_z[check_idx] - st_z[i]) < skim_flat_delta:
+                if (
+                    skim_lo <= st_z[i] <= skim_hi
+                    and abs(ac_z[check_idx] - st_z[i]) < skim_flat_delta
+                ):
                     mult[i] = skim_weight
                     skim_downweighted += 1
 
@@ -174,7 +179,9 @@ def apply_action_z_floor(raw, floor_cfg: dict | None):
         cur = mdh_fk_tip_xyz_mm(q_sub, mdh, wg)
         max_ik_err = float(np.abs(tgt_xyz - cur).max())
         if max_ik_err > 1e-3:
-            raise RuntimeError(f"MDH IK action Z-floor failed to converge: max_err={max_ik_err:.6f} mm")
+            raise RuntimeError(
+                f"MDH IK action Z-floor failed to converge: max_err={max_ik_err:.6f} mm"
+            )
         q_new[mask] = q_sub
 
     # Fail-fast Piper standard J1-J3 joint bounds check
@@ -182,7 +189,7 @@ def apply_action_z_floor(raw, floor_cfg: dict | None):
     for j, (lo, hi) in enumerate(bounds):
         if float(q_new[:, j].min()) < lo or float(q_new[:, j].max()) > hi:
             raise RuntimeError(
-                f"Lifted joint_{j+1} out of bounds [{lo}, {hi}]: "
+                f"Lifted joint_{j + 1} out of bounds [{lo}, {hi}]: "
                 f"[{float(q_new[:, j].min()):.4f}, {float(q_new[:, j].max()):.4f}]"
             )
 
@@ -226,7 +233,9 @@ def reproject_sessions_to_a_wrist(raw, reproj_cfg: dict | None):
             target_mask[s:e] = True
     n_target = int(target_mask.sum())
     if n_target == 0:
-        raise RuntimeError(f"reproject_sessions_to_a_wrist matched 0 frames for sessions {sorted(sessions)}")
+        raise RuntimeError(
+            f"reproject_sessions_to_a_wrist matched 0 frames for sessions {sorted(sessions)}"
+        )
 
     def solve_ik_3x3(q3_init: np.ndarray, target_xyz: np.ndarray):
         q_sub = q3_init.astype(np.float64).copy()
@@ -246,12 +255,14 @@ def reproject_sessions_to_a_wrist(raw, reproj_cfg: dict | None):
             q_sub += np.linalg.solve(jac, err_xyz[..., None])[..., 0]
         max_err = float(np.abs(target_xyz - mdh_fk_tip_xyz_mm(q_sub, mdh, wg)).max())
         if max_err > 1e-3:
-            raise RuntimeError(f"A-wrist IK reprojection failed to converge: max_err={max_err:.6f} mm")
+            raise RuntimeError(
+                f"A-wrist IK reprojection failed to converge: max_err={max_err:.6f} mm"
+            )
         bounds = [(-2.618, 2.618), (0.0, 3.14159), (-2.967, 0.0)]
         for j, (lo, hi) in enumerate(bounds):
             if float(q_sub[:, j].min()) < lo or float(q_sub[:, j].max()) > hi:
                 raise RuntimeError(
-                    f"Reprojected joint_{j+1} out of bounds [{lo}, {hi}]: "
+                    f"Reprojected joint_{j + 1} out of bounds [{lo}, {hi}]: "
                     f"[{float(q_sub[:, j].min()):.4f}, {float(q_sub[:, j].max()):.4f}]"
                 )
         return q_sub, max_err
@@ -280,7 +291,9 @@ def reproject_sessions_to_a_wrist(raw, reproj_cfg: dict | None):
             q3_ac_new, err_ac = solve_ik_3x3(q6_ac[:, :3], xyz_ac)
             max_st_err = max(max_st_err, err_st)
             max_ac_err = max(max_ac_err, err_ac)
-            max_dq_st = np.maximum(max_dq_st, np.degrees(np.abs(q3_st_new - q6_st[:, :3])).max(axis=0))
+            max_dq_st = np.maximum(
+                max_dq_st, np.degrees(np.abs(q3_st_new - q6_st[:, :3])).max(axis=0)
+            )
             global_idx = np.arange(part_start, part_end)[local_mask]
             raw.states[global_idx, :3] = q3_st_new.astype(np.float32)
             raw.actions[global_idx, :3] = q3_ac_new.astype(np.float32)
@@ -346,13 +359,19 @@ def compute_hover_descent_multipliers(raw, cfg: dict | None):
         is_skim_sess = prov["source_session"] in skim_sessions
         for i in range(start, end):
             z0 = float(st_z[i])
-            if not (descent_z_lo <= z0 <= descent_z_hi or (is_skim_sess and skim_lo <= z0 <= skim_hi)):
+            if not (
+                descent_z_lo <= z0 <= descent_z_hi or (is_skim_sess and skim_lo <= z0 <= skim_hi)
+            ):
                 continue
             hi = min(end, i + horizon)
             zf = ac_z[i:hi]
             zmin = float(zf.min())
             dz_end = float(zf[-1] - z0)
-            if descent_z_lo <= z0 <= descent_z_hi and zmin < descent_target_min and dz_end < -descent_min_drop:
+            if (
+                descent_z_lo <= z0 <= descent_z_hi
+                and zmin < descent_target_min
+                and dz_end < -descent_min_drop
+            ):
                 mult[i] = descent_boost
                 boosted_descent += 1
             elif (
@@ -410,7 +429,9 @@ def apply_session_action_z_bump(raw, bump_cfg: dict | None):
         if prov["source_session"] in sessions:
             sess_mask[s:e] = True
     if not sess_mask.any():
-        raise RuntimeError(f"apply_session_action_z_bump matched 0 frames for sessions {sorted(sessions)}")
+        raise RuntimeError(
+            f"apply_session_action_z_bump matched 0 frames for sessions {sorted(sessions)}"
+        )
 
     q_act = raw.actions[:, :3].astype(np.float64)
     xyz_act = mdh_fk_tip_xyz_mm(q_act, mdh, wg)
@@ -441,14 +462,16 @@ def apply_session_action_z_bump(raw, bump_cfg: dict | None):
         cur = mdh_fk_tip_xyz_mm(q_sub, mdh, wg)
         max_ik_err = float(np.abs(tgt_xyz - cur).max())
         if max_ik_err > 1e-3:
-            raise RuntimeError(f"MDH IK action Z-bump failed to converge: max_err={max_ik_err:.6f} mm")
+            raise RuntimeError(
+                f"MDH IK action Z-bump failed to converge: max_err={max_ik_err:.6f} mm"
+            )
         q_new[mask] = q_sub
 
     bounds = [(-2.618, 2.618), (0.0, 3.14159), (-2.967, 0.0)]
     for j, (lo, hi) in enumerate(bounds):
         if float(q_new[:, j].min()) < lo or float(q_new[:, j].max()) > hi:
             raise RuntimeError(
-                f"Bumped joint_{j+1} out of bounds [{lo}, {hi}]: "
+                f"Bumped joint_{j + 1} out of bounds [{lo}, {hi}]: "
                 f"[{float(q_new[:, j].min()):.4f}, {float(q_new[:, j].max()):.4f}]"
             )
 

@@ -20,7 +20,9 @@ SIX_STAGE = PREV_STAGE.parent / "pusht-c-six-joint-01-03-20261129"
 FIXED_WRIST_A = np.array([-0.037943, 0.590427, 0.029880], dtype=np.float64)
 
 
-def mdh_fk_tip_xyz_mm(q_rad: np.ndarray, mdh: np.ndarray, wg: dict, fixed_wrist=FIXED_WRIST_A) -> np.ndarray:
+def mdh_fk_tip_xyz_mm(
+    q_rad: np.ndarray, mdh: np.ndarray, wg: dict, fixed_wrist=FIXED_WRIST_A
+) -> np.ndarray:
     """Vectorized Craig Modified DH FK returning (..., 3) tip [X, Y, table_height_Z] in mm."""
     q = np.asarray(q_rad, dtype=np.float64)
     lead = q.shape[:-1]
@@ -151,7 +153,10 @@ def evaluate_checkpoint(
         standard = z["standard"]
     slot = {int(ix): j for j, ix in enumerate(indices)}
     with np.load(PREV_STAGE / "recorded-development-inputs.npz", allow_pickle=False) as src:
-        ref = {k: src[k].copy() for k in ("images", "states", "tasks", "seeds", "rtc_seeds", "start_ids")}
+        ref = {
+            k: src[k].copy()
+            for k in ("images", "states", "tasks", "seeds", "rtc_seeds", "start_ids")
+        }
     with np.load(OLD_STAGE / "real-20261129/real-inputs.npz", allow_pickle=False) as z:
         low_im, low_q, low_seq = z["images"], z["states"], z["sequence"]
     with np.load(SIX_STAGE / "high-approach-inputs.npz", allow_pickle=False) as z:
@@ -175,7 +180,9 @@ def evaluate_checkpoint(
         model.configure_action_steps(act_n_steps)
         model.configure_temporal_ensemble(act_te)
     else:
-        model = SmolVLAChunkPredictor.from_checkpoint(str(cp), task=task, vlm_assets=spec["vlm_assets"])
+        model = SmolVLAChunkPredictor.from_checkpoint(
+            str(cp), task=task, vlm_assets=spec["vlm_assets"]
+        )
         model.model.config.num_steps = num_steps
         model.configure_noise_scale(noise_scale)
     model.model.float()
@@ -208,9 +215,7 @@ def evaluate_checkpoint(
         metrics_by_start = {}
         for layout in sorted(set(dev_layouts)):
             demo_chunk_maes, demo_first_maes, demo_per_joint = [], [], []
-            demos_in_layout = sorted(
-                {d for d, lay in zip(dev_demos, dev_layouts) if lay == layout}
-            )
+            demos_in_layout = sorted({d for d, lay in zip(dev_demos, dev_layouts) if lay == layout})
             for dkey in demos_in_layout:
                 mask_d = np.array([d == dkey for d in dev_demos])
                 p_d, g_d, pad_d = dev_preds[mask_d], dev_gt[mask_d], dev_pad[mask_d]
@@ -224,7 +229,9 @@ def evaluate_checkpoint(
                 anchors=int(sum(lay == layout for lay in dev_layouts)),
                 first_j13_mae_deg=round(float(np.mean(demo_first_maes)), 4),
                 chunk_j13_mae_deg=round(float(np.mean(demo_chunk_maes)), 4),
-                per_joint_chunk_mae_deg=[round(float(x), 4) for x in np.mean(demo_per_joint, axis=0)],
+                per_joint_chunk_mae_deg=[
+                    round(float(x), 4) for x in np.mean(demo_per_joint, axis=0)
+                ],
             )
 
         d2 = np.degrees(np.diff(dev_preds, n=2, axis=1))
@@ -241,11 +248,7 @@ def evaluate_checkpoint(
         for r in w_rows:
             ix_i = r["index"]
             item = dev_view[ix_i]
-            rgb = (
-                imgs[slot[ix_i]]
-                if ix_i in slot
-                else item[IMAGE_FEATURE].permute(1, 2, 0).numpy()
-            )
+            rgb = imgs[slot[ix_i]] if ix_i in slot else item[IMAGE_FEATURE].permute(1, 2, 0).numpy()
             st3 = item["observation.state"].numpy()
             w_preds.append(predict_raw(rgb, st3, 42 + ix_i))
             w_gt.append(item["action"].numpy())
@@ -267,18 +270,24 @@ def evaluate_checkpoint(
             moving_anchors=int(moving.sum()),
             chunk_j13_mae_deg=round(float(np.degrees(np.abs(w_preds - w_gt))[~w_pad].mean()), 4),
             half_s_direction_cos_median=round(float(np.median(cos)), 4) if len(cos) else None,
-            half_s_positive_alignment_frac=round(float((cos > 0.5).mean()), 4) if len(cos) else None,
+            half_s_positive_alignment_frac=round(float((cos > 0.5).mean()), 4)
+            if len(cos)
+            else None,
             half_s_magnitude_ratio_median=(
                 round(float(np.median(pr_norm[moving] / hum_norm[moving])), 4) if len(cos) else None
             ),
         )
 
         # 3. Historical low/high failure diagnostics
-        low_preds = np.stack([predict_raw(im, q, 42 + n) for im, q, n in zip(low_im, low_q, low_seq)])
+        low_preds = np.stack(
+            [predict_raw(im, q, 42 + n) for im, q, n in zip(low_im, low_q, low_seq)]
+        )
         high_preds = np.stack(
             [predict_raw(im, q, 42 + n) for im, q, n in zip(high_im, high_q, high_seq)]
         )
-        low_fk = fk_safety_summary(mdh_fk_tip_xyz_mm(low_preds, mdh, wg)) if mdh is not None else None
+        low_fk = (
+            fk_safety_summary(mdh_fk_tip_xyz_mm(low_preds, mdh, wg)) if mdh is not None else None
+        )
         high_fk = (
             fk_safety_summary(mdh_fk_tip_xyz_mm(high_preds, mdh, wg)) if mdh is not None else None
         )
@@ -290,7 +299,9 @@ def evaluate_checkpoint(
             replay_preds = np.stack(
                 [
                     predict_raw(im, q, 42 + i)
-                    for i, (im, q) in enumerate(zip(replay["images"], replay["states"], strict=True))
+                    for i, (im, q) in enumerate(
+                        zip(replay["images"], replay["states"], strict=True)
+                    )
                 ]
             )
             r_xyz = mdh_fk_tip_xyz_mm(replay_preds, mdh, wg)
@@ -326,8 +337,12 @@ def evaluate_checkpoint(
                         crush_box_steps=int(crush.sum()),
                         crush_box_frames=int(crush.any(axis=1).sum()),
                         clear_front_x455_frames=int(clear_front.any(axis=1).sum()),
-                        desc_x_median_mm=round(float(np.median(x[desc])), 2) if desc.any() else None,
-                        desc_y_median_mm=round(float(np.median(y[desc])), 2) if desc.any() else None,
+                        desc_x_median_mm=round(float(np.median(x[desc])), 2)
+                        if desc.any()
+                        else None,
+                        desc_y_median_mm=round(float(np.median(y[desc])), 2)
+                        if desc.any()
+                        else None,
                     )
                 elif tag == "start02_fine_withdraw":
                     entry.update(

@@ -107,9 +107,7 @@ def smolvla_compile_mode(policy):
     """Resolve optional torch.compile mode (null, 'default', or 'reduce-overhead')."""
     value = (policy or {}).get("compile_mode")
     if value not in (None, "default", "reduce-overhead"):
-        raise ValueError(
-            "C SmolVLA compile_mode must be null, 'default', or 'reduce-overhead'"
-        )
+        raise ValueError("C SmolVLA compile_mode must be null, 'default', or 'reduce-overhead'")
     return value
 
 

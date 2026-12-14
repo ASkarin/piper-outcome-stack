@@ -82,10 +82,9 @@ class ChunkSmootherPlan:
             if k > 0:
                 u = (np.arange(k, dtype=np.float64) + 1.0) / (k + 1.0)
                 alpha = (3.0 * u * u - 2.0 * u * u * u)[:, None]
-                actions[start : start + k, : self.axes] = (
-                    (1.0 - alpha) * self.actions[previous_start : previous_start + k, : self.axes]
-                    + alpha * actions[start : start + k, : self.axes]
-                )
+                actions[start : start + k, : self.axes] = (1.0 - alpha) * self.actions[
+                    previous_start : previous_start + k, : self.axes
+                ] + alpha * actions[start : start + k, : self.axes]
         self.origin, self.start_index = origin_tick, start
         self.actions = actions
         return actions
@@ -121,9 +120,7 @@ class AsyncSmolVLAExecutor:
         if joint_smoothing is None:
             joint_smoothing = "causal_5hz" if joint_lowpass else "none"
         if joint_smoothing not in ("none", "zero_phase_5hz", "causal_5hz"):
-            raise ValueError(
-                "joint_smoothing must be 'none', 'zero_phase_5hz', or 'causal_5hz'"
-            )
+            raise ValueError("joint_smoothing must be 'none', 'zero_phase_5hz', or 'causal_5hz'")
         if joint_lowpass and joint_smoothing == "none":
             raise ValueError("joint_lowpass=True conflicts with joint_smoothing='none'")
         if type(swap_blend_steps) is not int or not 0 <= swap_blend_steps <= 25:
@@ -294,9 +291,7 @@ class AsyncSmolVLAExecutor:
             if self.timeline.active is not None
             else project_gripper(raw, "zero")
         )
-        smoothing = getattr(
-            self, "joint_smoothing", "causal_5hz" if self.joint_lowpass else "none"
-        )
+        smoothing = getattr(self, "joint_smoothing", "causal_5hz" if self.joint_lowpass else "none")
         self.execution_details = {
             **self.execution_details,
             "raw_target_rad_m": raw.tolist(),
@@ -311,9 +306,7 @@ class AsyncSmolVLAExecutor:
 
     @property
     def target_transform(self):
-        smoothing = getattr(
-            self, "joint_smoothing", "causal_5hz" if self.joint_lowpass else "none"
-        )
+        smoothing = getattr(self, "joint_smoothing", "causal_5hz" if self.joint_lowpass else "none")
         blend = getattr(self, "swap_blend_steps", 0)
         if smoothing == "causal_5hz":
             base = "butterworth2_5hz_joints"

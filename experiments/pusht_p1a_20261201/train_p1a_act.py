@@ -89,7 +89,9 @@ def run(spec):
     if z_summary is not None:
         sampling_summary["z_hygiene"] = z_summary
     dev_ids = {(r["source_session"], r["source_episode"]) for r in development.lineage}
-    require(len(dev_ids) == counts["development"], "original development demonstration count differs")
+    require(
+        len(dev_ids) == counts["development"], "original development demonstration count differs"
+    )
     horizon = spec["input_contract"]["chunk_size"]
     axes = raw.actions.shape[-1]
     require(axes == 3, f"P1-A ACT expects 3-axis action_dim, got {axes}")
@@ -278,7 +280,9 @@ def run(spec):
             ),
         )
         status["parameter_update_max_abs"] = deltas
-        require(deltas["backbone_conv1"] > 0.0 and deltas["action_head"] > 0.0, "ACT did not update")
+        require(
+            deltas["backbone_conv1"] > 0.0 and deltas["action_head"] > 0.0, "ACT did not update"
+        )
         cp = output / "checkpoints" / f"{cfg.steps:06d}" / "pretrained_model"
         write_json(cp / "representation.json", representation_meta)
         if spec.get("witness", False):

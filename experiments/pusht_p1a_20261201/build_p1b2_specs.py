@@ -184,7 +184,9 @@ def build_p1b2_specs(stage_root: Path, runs_root: Path, training_commit: str):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("--stage-root", type=Path, default=Path("/workspace/piper/staging/csm/pusht-p1a-20261201"))
+    p.add_argument(
+        "--stage-root", type=Path, default=Path("/workspace/piper/staging/csm/pusht-p1a-20261201")
+    )
     p.add_argument("--runs-root", type=Path, default=Path("/workspace/piper/runs/csm"))
     p.add_argument("--training-commit", type=str, required=True)
     a = p.parse_args()

@@ -9,9 +9,7 @@ from pathlib import Path
 def build_p1a3_specs(stage_root: Path, runs_root: Path, training_commit: str):
     specs_dir = stage_root / "specs"
     base_smol = json.loads((specs_dir / "full-smolvla-p1a-all30.json").read_text())
-    p1a_6k_cp = str(
-        Path(base_smol["output_dir"]) / "checkpoints/006000/pretrained_model"
-    )
+    p1a_6k_cp = str(Path(base_smol["output_dir"]) / "checkpoints/006000/pretrained_model")
     geom_npz = str(stage_root / "real-replay-20261201.npz")
 
     def make_smol(
@@ -139,7 +137,9 @@ def build_p1a3_specs(stage_root: Path, runs_root: Path, training_commit: str):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("--stage-root", type=Path, default=Path("/workspace/piper/staging/csm/pusht-p1a-20261201"))
+    p.add_argument(
+        "--stage-root", type=Path, default=Path("/workspace/piper/staging/csm/pusht-p1a-20261201")
+    )
     p.add_argument("--runs-root", type=Path, default=Path("/workspace/piper/runs/csm"))
     p.add_argument("--training-commit", type=str, required=True)
     a = p.parse_args()

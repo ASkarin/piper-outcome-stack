@@ -16,11 +16,15 @@ from piper_policy.statistics import apply_joint_state_std_floor, numeric_stats
 
 def test_act_and_smolvla_execution_setting_overrides():
     assert task_c.act_execution_settings({}) == (1, 0.01)
-    assert task_c.act_execution_settings({"n_action_steps": 10, "temporal_ensemble_coeff": None}) == (
+    assert task_c.act_execution_settings(
+        {"n_action_steps": 10, "temporal_ensemble_coeff": None}
+    ) == (
         10,
         None,
     )
-    assert task_c.act_execution_settings({"n_action_steps": 1, "temporal_ensemble_coeff": -0.15}) == (
+    assert task_c.act_execution_settings(
+        {"n_action_steps": 1, "temporal_ensemble_coeff": -0.15}
+    ) == (
         1,
         -0.15,
     )
@@ -277,7 +281,9 @@ def test_configure_vision_unfreeze_freezes_text_and_keeps_vision_connector_train
     assert all(not p.requires_grad for p in vlm_m.text_model.parameters())
     assert all(p.requires_grad for p in m.expert.parameters())
     m.model.vlm_with_expert.train(True)
-    assert vlm_m.vision_model.training and vlm_m.connector.training and not vlm_m.text_model.training
+    assert (
+        vlm_m.vision_model.training and vlm_m.connector.training and not vlm_m.text_model.training
+    )
     groups = m.get_optim_params()
     assert len(groups) == 2 and groups[0]["lr"] == 1e-5
 
@@ -375,7 +381,9 @@ def test_async_relative_smolvla_with_three_joint_lowpass():
 
         def encode_execution_actions(self, actions, *, anchor_state=None):
             assert anchor_state is not None
-            return np.asarray(actions, dtype=np.float32) - np.asarray(anchor_state, dtype=np.float32)
+            return np.asarray(actions, dtype=np.float32) - np.asarray(
+                anchor_state, dtype=np.float32
+            )
 
         def predict_chunk(self, image, state, **kwargs):
             t = np.arange(50, dtype=np.float32)
@@ -471,9 +479,7 @@ def test_chunk_smoother_zero_phase_has_zero_ramp_lag_and_c1_blend_is_monotonic()
         ("zero_phase_5hz", 4, "zero_phase_5hz_c1_blend_4_joints"),
     ],
 )
-def test_async_relative_smolvla_combo_a_and_b_zero_lag_prefix(
-    smoothing, blend, expected_transform
-):
+def test_async_relative_smolvla_combo_a_and_b_zero_lag_prefix(smoothing, blend, expected_transform):
     class FakeRelativePredictor:
         is_relative_action = True
 
@@ -486,7 +492,9 @@ def test_async_relative_smolvla_combo_a_and_b_zero_lag_prefix(
 
         def encode_execution_actions(self, actions, *, anchor_state=None):
             assert anchor_state is not None
-            return np.asarray(actions, dtype=np.float32) - np.asarray(anchor_state, dtype=np.float32)
+            return np.asarray(actions, dtype=np.float32) - np.asarray(
+                anchor_state, dtype=np.float32
+            )
 
         def predict_chunk(self, image, state, **kwargs):
             if kwargs.get("previous_model_actions") is not None:
@@ -603,5 +611,9 @@ def test_pusht_clean_tail_weights_session_group_boosting():
     assert float(w2[:10].sum()) == 0.0 and abs(float(w2.sum()) - 1.0) < 1e-10
     with pytest.raises(RuntimeError):
         pusht_clean_tail_weights(
-            raw_obj, expected_demos=10, expected_cells=2, boost_sessions=["missing"], boost_cell_fraction=0.35
+            raw_obj,
+            expected_demos=10,
+            expected_cells=2,
+            boost_sessions=["missing"],
+            boost_cell_fraction=0.35,
         )

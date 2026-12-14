@@ -8,7 +8,9 @@ from pathlib import Path
 from build_p1a_specs import load_new_source, manifest_sha256
 
 
-def build_p1b_specs(stage_root: Path, p1b_dataset_root: Path, runs_root: Path, training_commit: str):
+def build_p1b_specs(
+    stage_root: Path, p1b_dataset_root: Path, runs_root: Path, training_commit: str
+):
     specs_dir = stage_root / "specs"
     base_p1a = json.loads((specs_dir / "full-smolvla-p1a-all30.json").read_text())
     p1a3_spec = json.loads((specs_dir / "full-smolvla-p1a3-ikfloor135-from-p1a6k.json").read_text())
@@ -180,11 +182,15 @@ def build_p1b_specs(stage_root: Path, p1b_dataset_root: Path, runs_root: Path, t
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("--stage-root", type=Path, default=Path("/workspace/piper/staging/csm/pusht-p1a-20261201"))
+    p.add_argument(
+        "--stage-root", type=Path, default=Path("/workspace/piper/staging/csm/pusht-p1a-20261201")
+    )
     p.add_argument(
         "--p1b-dataset-root",
         type=Path,
-        default=Path("/workspace/piper/staging/csm/pusht-p1a-20261201/datasets/20261203T133024Z-tx0p18_n"),
+        default=Path(
+            "/workspace/piper/staging/csm/pusht-p1a-20261201/datasets/20261203T133024Z-tx0p18_n"
+        ),
     )
     p.add_argument("--runs-root", type=Path, default=Path("/workspace/piper/runs/csm"))
     p.add_argument("--training-commit", type=str, required=True)

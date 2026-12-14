@@ -246,7 +246,9 @@ class SmolVLAChunkPredictor:
                 anchor_state, dtype=torch.float32, device=self.model.config.device
             )
             if anchor.shape != (self.action_dim,) or not torch.isfinite(anchor).all():
-                raise ValueError("relative SmolVLA anchor_state must match action_dim and be finite")
+                raise ValueError(
+                    "relative SmolVLA anchor_state must match action_dim and be finite"
+                )
             values = values - anchor.unsqueeze(0)
         with torch.no_grad():
             encoded = normalizers[0]({"action": values})["action"]

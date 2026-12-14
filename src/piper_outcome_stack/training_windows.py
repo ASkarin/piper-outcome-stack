@@ -88,7 +88,10 @@ def pusht_clean_tail_weights(
             seen_sessions.update(g_sess)
             total_group_frac += g_frac
             parsed_groups.append((g_name, g_sess, g_frac))
-        require(0.0 < total_group_frac < 1.0, f"sum of group fractions must be in (0, 1): {total_group_frac}")
+        require(
+            0.0 < total_group_frac < 1.0,
+            f"sum of group fractions must be in (0, 1): {total_group_frac}",
+        )
     else:
         parsed_groups = None
         if boost_set is not None or boost_cell_fraction is not None:
@@ -219,7 +222,9 @@ def pusht_clean_tail_weights(
             final_tail_min_motion_deg=final_tail_min_motion_deg,
             final_still_weight=final_still_weight,
             boost_sessions=sorted(boost_set) if boost_set is not None else None,
-            boost_cell_fraction=float(boost_cell_fraction) if boost_cell_fraction is not None else None,
+            boost_cell_fraction=float(boost_cell_fraction)
+            if boost_cell_fraction is not None
+            else None,
             session_group_fractions=session_group_fractions,
         ),
         **stats,

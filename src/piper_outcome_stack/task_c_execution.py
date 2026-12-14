@@ -148,9 +148,7 @@ def prepare_policy(config, selected, directory):
         predictor.configure_temporal_ensemble(te_coeff)
         executor = predictor
         checks = verify_act_reference(executor, recorded, safety, fixed_wrist_rad=fixed_wrist)
-        scope = (
-            "FP32 absolute ACT chunks and consecutive execution targets on recorded inputs"
-        )
+        scope = "FP32 absolute ACT chunks and consecutive execution targets on recorded inputs"
     else:
         stride, num_steps, initial_delay = smolvla_rtc_settings(policy)
         joint_lowpass = smolvla_joint_lowpass(policy)

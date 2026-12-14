@@ -157,7 +157,10 @@ def predict_candidate(
             raise ValueError("fixed-opening policy cannot plan gripper movement")
         if fixed_wrist_rad is not None:
             check_target = np.concatenate(
-                [np.asarray(target, dtype=np.float64), np.asarray(fixed_wrist_rad, dtype=np.float64)]
+                [
+                    np.asarray(target, dtype=np.float64),
+                    np.asarray(fixed_wrist_rad, dtype=np.float64),
+                ]
             )
             recorded_prediction["expanded_arm_target_rad"] = check_target.tolist()
         else:

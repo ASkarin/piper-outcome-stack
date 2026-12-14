@@ -127,8 +127,7 @@ def witness_reload_and_rtc(checkpoint, development, live_model, pre, post, vlm_a
         gripper_lower_bound="zero",
     )
     require(
-        rtc_pack.actions.shape == (50, reloaded.action_dim)
-        and np.isfinite(rtc_pack.actions).all(),
+        rtc_pack.actions.shape == (50, reloaded.action_dim) and np.isfinite(rtc_pack.actions).all(),
         "RTC witness prediction invalid",
     )
     return dict(
@@ -198,7 +197,9 @@ def run(spec):
         "development original-demo count differs",
     )
     encoding = spec.get("action_encoding", "relative")
-    require(encoding == "relative", f"P1-A SmolVLA expects relative action encoding, got {encoding}")
+    require(
+        encoding == "relative", f"P1-A SmolVLA expects relative action encoding, got {encoding}"
+    )
     axes = raw.actions.shape[-1]
     require(axes == 3, f"P1-A SmolVLA expects 3-axis action_dim, got {axes}")
 
@@ -427,9 +428,7 @@ def run(spec):
                 .max()
             ),
             state_proj=float(
-                (model.model.state_proj.weight.detach().cpu() - snapshots["state_proj"])
-                .abs()
-                .max()
+                (model.model.state_proj.weight.detach().cpu() - snapshots["state_proj"]).abs().max()
             ),
         )
         result["parameter_update_max_abs"] = deltas

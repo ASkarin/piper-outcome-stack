@@ -69,7 +69,9 @@ def make_processors(
         stats["action"] = numeric_stats(encoded)
     elif encoding == "relative":
         if relative_stats is None:
-            raise ValueError("relative SmolVLA encoding requires explicit train-only relative_stats")
+            raise ValueError(
+                "relative SmolVLA encoding requires explicit train-only relative_stats"
+            )
         stats["action"] = {key: np.asarray(value) for key, value in relative_stats.items()}
     elif encoding != "absolute":
         raise ValueError(f"unsupported action encoding: {encoding}")

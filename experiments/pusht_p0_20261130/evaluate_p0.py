@@ -36,7 +36,9 @@ def demo_final_withdrawal_anchors(dev_view, *, stride=10, window_frames=100):
         last_active = end - 1
         while last_active > start:
             hi = min(end, last_active + 10)
-            disp = float(np.abs(deg_a[last_active - start : hi - start] - deg_s[last_active - start]).max())
+            disp = float(
+                np.abs(deg_a[last_active - start : hi - start] - deg_s[last_active - start]).max()
+            )
             if disp >= 0.2:
                 break
             last_active -= 1
@@ -85,7 +87,10 @@ def evaluate_checkpoint(
         standard = z["standard"]
     slot = {int(ix): j for j, ix in enumerate(indices)}
     with np.load(PREV_STAGE / "recorded-development-inputs.npz", allow_pickle=False) as src:
-        ref = {k: src[k].copy() for k in ("images", "states", "tasks", "seeds", "rtc_seeds", "start_ids")}
+        ref = {
+            k: src[k].copy()
+            for k in ("images", "states", "tasks", "seeds", "rtc_seeds", "start_ids")
+        }
     with np.load(OLD_STAGE / "real-20261129/real-inputs.npz", allow_pickle=False) as z:
         low_im, low_q, low_seq = z["images"], z["states"], z["sequence"]
     with np.load(SIX_STAGE / "high-approach-inputs.npz", allow_pickle=False) as z:
@@ -97,7 +102,9 @@ def evaluate_checkpoint(
         model.configure_action_steps(act_n_steps)
         model.configure_temporal_ensemble(act_te)
     else:
-        model = SmolVLAChunkPredictor.from_checkpoint(str(cp), task=task, vlm_assets=spec["vlm_assets"])
+        model = SmolVLAChunkPredictor.from_checkpoint(
+            str(cp), task=task, vlm_assets=spec["vlm_assets"]
+        )
         model.model.config.num_steps = num_steps
     model.model.float()
     model.model.config.use_amp = False
@@ -134,9 +141,7 @@ def evaluate_checkpoint(
         metrics_by_start = {}
         for layout in sorted(set(dev_layouts)):
             demo_chunk_maes, demo_first_maes, demo_per_joint = [], [], []
-            demos_in_layout = sorted(
-                {d for d, lay in zip(dev_demos, dev_layouts) if lay == layout}
-            )
+            demos_in_layout = sorted({d for d, lay in zip(dev_demos, dev_layouts) if lay == layout})
             for dkey in demos_in_layout:
                 mask_d = np.array([d == dkey for d in dev_demos])
                 p_d, g_d, pad_d = dev_preds[mask_d], dev_gt[mask_d], dev_pad[mask_d]
@@ -159,11 +164,7 @@ def evaluate_checkpoint(
         for r in w_rows:
             ix_i = r["index"]
             item = dev_view[ix_i]
-            rgb = (
-                imgs[slot[ix_i]]
-                if ix_i in slot
-                else item[IMAGE_FEATURE].permute(1, 2, 0).numpy()
-            )
+            rgb = imgs[slot[ix_i]] if ix_i in slot else item[IMAGE_FEATURE].permute(1, 2, 0).numpy()
             st3 = item["observation.state"].numpy()
             w_preds.append(predict_raw(rgb, st3, 42 + ix_i))
             w_gt.append(item["action"].numpy())
@@ -182,7 +183,9 @@ def evaluate_checkpoint(
         hum_norm = np.linalg.norm(gt_d24, axis=-1)
         pr_norm = np.linalg.norm(pr_d24, axis=-1)
         moving = hum_norm >= 2.0
-        cos = (gt_d24[moving] * pr_d24[moving]).sum(-1) / (hum_norm[moving] * np.maximum(pr_norm[moving], 1e-6))
+        cos = (gt_d24[moving] * pr_d24[moving]).sum(-1) / (
+            hum_norm[moving] * np.maximum(pr_norm[moving], 1e-6)
+        )
         withdrawal_summary = dict(
             anchors=len(w_rows),
             valid_half_s_anchors=int(valid_24.sum()),
@@ -190,12 +193,18 @@ def evaluate_checkpoint(
             chunk_j13_mae_deg=float(np.degrees(np.abs(w_preds - w_gt))[~w_pad].mean()),
             half_s_direction_cos_median=float(np.median(cos)) if len(cos) else None,
             half_s_positive_alignment_frac=float((cos > 0.5).mean()) if len(cos) else None,
-            half_s_magnitude_ratio_median=float(np.median(pr_norm[moving] / hum_norm[moving])) if len(cos) else None,
+            half_s_magnitude_ratio_median=float(np.median(pr_norm[moving] / hum_norm[moving]))
+            if len(cos)
+            else None,
         )
 
         # 3. Historical low/high failure diagnostics
-        low_preds = np.stack([predict_raw(im, q, 42 + n) for im, q, n in zip(low_im, low_q, low_seq)])
-        high_preds = np.stack([predict_raw(im, q, 42 + n) for im, q, n in zip(high_im, high_q, high_seq)])
+        low_preds = np.stack(
+            [predict_raw(im, q, 42 + n) for im, q, n in zip(low_im, low_q, low_seq)]
+        )
+        high_preds = np.stack(
+            [predict_raw(im, q, 42 + n) for im, q, n in zip(high_im, high_q, high_seq)]
+        )
 
         # 4. Export 20-sample FP32 reference.npz
         if kind != "act":

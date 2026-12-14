@@ -31,7 +31,15 @@ def build_p1a2_specs(stage_root: Path, runs_root: Path, training_commit: str):
             skim_weight=skim_weight,
         )
 
-    def make_smol(run_id: str, arm: str, boost_frac: float, skim_weight: float, *, witness: bool, root_parent: Path):
+    def make_smol(
+        run_id: str,
+        arm: str,
+        boost_frac: float,
+        skim_weight: float,
+        *,
+        witness: bool,
+        root_parent: Path,
+    ):
         sp = copy.deepcopy(base_smol)
         sp["run_id"] = run_id
         sp["arm"] = arm
@@ -60,7 +68,9 @@ def build_p1a2_specs(stage_root: Path, runs_root: Path, training_commit: str):
         )
         return sp
 
-    def make_act(run_id: str, boost_frac: float, skim_weight: float, *, witness: bool, root_parent: Path):
+    def make_act(
+        run_id: str, boost_frac: float, skim_weight: float, *, witness: bool, root_parent: Path
+    ):
         sp = copy.deepcopy(base_act)
         sp["run_id"] = run_id
         sp["run_root"] = str(root_parent / run_id)
@@ -84,7 +94,12 @@ def build_p1a2_specs(stage_root: Path, runs_root: Path, training_commit: str):
     w_root = stage_root / "witness-runs"
     out = {
         "witness-smolvla-p1a2-z135.json": make_smol(
-            "witness-smolvla-p1a2-z135", "p1a2_z135_r25", 0.25, 0.5, witness=True, root_parent=w_root
+            "witness-smolvla-p1a2-z135",
+            "p1a2_z135_r25",
+            0.25,
+            0.5,
+            witness=True,
+            root_parent=w_root,
         ),
         "full-smolvla-p1a2-z135-r25-skim05.json": make_smol(
             "smolvla-p1a2-z135-r25-skim05-6k-20261203-seed42",
@@ -121,7 +136,9 @@ def build_p1a2_specs(stage_root: Path, runs_root: Path, training_commit: str):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("--stage-root", type=Path, default=Path("/workspace/piper/staging/csm/pusht-p1a-20261201"))
+    p.add_argument(
+        "--stage-root", type=Path, default=Path("/workspace/piper/staging/csm/pusht-p1a-20261201")
+    )
     p.add_argument("--runs-root", type=Path, default=Path("/workspace/piper/runs/csm"))
     p.add_argument("--training-commit", type=str, required=True)
     a = p.parse_args()
