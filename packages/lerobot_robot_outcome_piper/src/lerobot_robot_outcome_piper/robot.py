@@ -837,7 +837,10 @@ class OutcomePiper(Robot):
         return values, width
 
     def _service_camera_wait(self):
-        raw = self.camera_input_poll() if self.camera_input_poll is not None else None
+        raw = None
+        if self.camera_input_poll is not None:
+            with span("camera_input_poll"):
+                raw = self.camera_input_poll()
         if raw is not None and raw.get("emergency_stop"):
             self.request_emergency_stop("Xbox B pressed while waiting for camera")
         with self._command_lock:
@@ -1584,6 +1587,17 @@ class OutcomePiper(Robot):
                         PiperState.FAULT, "home waypoint does not match the current sequence"
                     )
             try:
+                if type(action) is OutcomePiperAction and action.fixed_gripper_m is not None:
+                    if (
+                        action.intent != "run"
+                        or action.gripper_plan is not None
+                        or action.fixed_gripper_m != self._last_gripper_target
+                        or action["gripper.pos"] != action.fixed_gripper_m
+                    ):
+                        raise OutcomePiperIntentRejected(
+                            "fixed gripper does not match the last dispatched A opening"
+                        )
+                    joints_only = True
                 if (
                     self._teleop is not None
                     and action.gripper_plan is not None

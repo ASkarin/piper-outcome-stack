@@ -10,7 +10,12 @@ import numpy as np
 import pytest
 from action_evidence import dispatched
 from lerobot_robot_outcome_piper.recording import TelemetryDataset
-from lerobot_robot_outcome_piper.xbox_raw import RawFrames, convert
+from lerobot_robot_outcome_piper.xbox_raw import (
+    MAX_PENDING_FRAMES,
+    MAX_PENDING_JOBS,
+    RawFrames,
+    convert,
+)
 from lerobot_robot_outcome_piper.safety import ACTION_KEYS
 from lerobot_robot_outcome_piper.record_control import EpisodeControls
 from lerobot_robot_outcome_piper.teleop_control import TeleopControl
@@ -101,7 +106,30 @@ def test_prepare_and_ingest_have_no_control_thread_file_io_and_freeze_pixels(tmp
         assert np.all(data["depth"] == 1)
 
 
-def test_blocked_writer_rejects_ninth_frame_without_waiting_or_false_save(tmp_path):
+def test_transient_disk_stall_preserves_every_queued_rgb_and_telemetry_row(tmp_path):
+    raw, robot, audit = setup(tmp_path)
+    audit.prepare_episode().result()
+    release = threading.Event()
+    raw.submit_io(release.wait, 10)
+    try:
+        # Twelve 50 Hz frames span the three slow writes in the real C failure.
+        for index in range(12):
+            audit.add_frame(frame(robot, index))
+    finally:
+        release.set()
+    audit.save_episode()
+    close(raw, audit)
+    attempt = next((raw.root / "attempts").iterdir())
+    assert json.loads((attempt / "result.json").read_text())["frames"] == 12
+    for index, line in enumerate((attempt / "frames.jsonl").read_text().splitlines()):
+        row = json.loads(line)
+        assert row["frame_index"] == index
+        assert np.all(np.load(attempt / row["files"]["observation.images.rgb"]) == index)
+    events = [json.loads(line) for line in (audit.path / "events.jsonl").read_text().splitlines()]
+    assert [e["frame_index"] for e in events if e["event"] == "frame_written"] == list(range(12))
+
+
+def test_blocked_writer_rejects_overflow_without_waiting_or_false_save(tmp_path):
     raw, robot, audit = setup(tmp_path)
     audit.prepare_episode().result()
     entered = threading.Event()
@@ -114,11 +142,11 @@ def test_blocked_writer_rejects_ninth_frame_without_waiting_or_false_save(tmp_pa
     raw.submit_io(block)
     assert entered.wait(2)
     try:
-        for _ in range(8):
+        for _ in range(MAX_PENDING_FRAMES):
             raw.add_frame({"action": np.zeros(7)})
         with pytest.raises(RuntimeError, match="queue full"):
             raw.add_frame({"action": np.zeros(7)})
-        assert raw.frames == 8 and not release.is_set()
+        assert raw.frames == MAX_PENDING_FRAMES and not release.is_set()
     finally:
         release.set()
     with pytest.raises(RuntimeError):
@@ -126,13 +154,19 @@ def test_blocked_writer_rejects_ninth_frame_without_waiting_or_false_save(tmp_pa
     with pytest.raises(RuntimeError):
         raw.finalize()
     with pytest.raises(RuntimeError):
-        audit.close()
+        audit.close(failure={"error": "raw writer queue full"})
+    assert (
+        json.loads((audit.path / "events.jsonl").read_text().splitlines()[-1])["event"] == "failed"
+    )
     raw.finish_capture(False)
     assert all(
         json.loads(p.read_text())["status"] != "saved"
         for p in raw.root.glob("attempts/*/result.json")
     )
-    assert len(next(raw.root.glob("attempts/*/frames.jsonl")).read_text().splitlines()) == 8
+    assert (
+        len(next(raw.root.glob("attempts/*/frames.jsonl")).read_text().splitlines())
+        == MAX_PENDING_FRAMES
+    )
 
 
 def test_phase_events_are_bounded_too(tmp_path):
@@ -148,7 +182,7 @@ def test_phase_events_are_bounded_too(tmp_path):
     raw.submit_io(block)
     assert entered.wait(2)
     try:
-        for _ in range(31):
+        for _ in range(MAX_PENDING_JOBS - 1):
             audit.emit("phase_probe")
         with pytest.raises(RuntimeError, match="queue full"):
             audit.emit("phase_probe")
@@ -334,3 +368,98 @@ def test_logging_after_enqueue_is_carried_into_next_frame_diagnostics():
     assert result["previous_cycle_post_enqueue_log"]["calls"] == 1
     reset()
     assert snapshot() == {}
+
+
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_parallel_payload_completion_never_publishes_a_later_frame_first(
+    tmp_path, monkeypatch, fail_first
+):
+    raw, robot, audit = setup(tmp_path)
+    audit.prepare_episode().result()
+    first_started, second_written, release = threading.Event(), threading.Event(), threading.Event()
+    original = np.save
+
+    def save(stream, value, **kw):
+        if Path(stream.name).name == "000000-0.npy":
+            first_started.set()
+            assert release.wait(3)
+            if fail_first:
+                raise OSError("first payload failed")
+        original(stream, value, **kw)
+        if Path(stream.name).name == "000001-0.npy":
+            second_written.set()
+
+    monkeypatch.setattr(np, "save", save)
+    try:
+        audit.add_frame(frame(robot, 0))
+        assert first_started.wait(2)
+        audit.add_frame(frame(robot, 1))
+        assert second_written.wait(2)
+        assert (raw.path / "frames.jsonl").read_text() == ""
+    finally:
+        release.set()
+    if fail_first:
+        with pytest.raises(OSError, match="first payload failed"):
+            audit.save_episode()
+        with pytest.raises(OSError):
+            raw.finalize()
+        with pytest.raises(OSError):
+            audit.close(failure={"error": "first payload failed"})
+        raw.finish_capture(False)
+        assert (
+            json.loads(next(raw.root.glob("attempts/*/result.json")).read_text())["status"]
+            == "failed"
+        )
+        assert '"event": "frame_written"' not in (audit.path / "events.jsonl").read_text()
+    else:
+        audit.save_episode()
+        close(raw, audit)
+        rows = [
+            json.loads(line)
+            for line in next(raw.root.glob("attempts/*/frames.jsonl")).read_text().splitlines()
+        ]
+        events = [
+            json.loads(line) for line in (audit.path / "events.jsonl").read_text().splitlines()
+        ]
+        assert [r["frame_index"] for r in rows] == [0, 1]
+        assert [r["frame_index"] for r in events if r["event"] == "frame_written"] == [0, 1]
+
+
+def test_sealed_conversion_uses_original_payloads_and_leaves_failed_capture_intact(tmp_path):
+    raw, robot, audit = setup(tmp_path)
+    audit.prepare_episode().result()
+    for idx in range(3):
+        audit.add_frame(frame(robot, idx))
+    audit.emit(
+        "episode_save_requested",
+        episode_index=0,
+        attempt=0,
+        position_id="start-02",
+        task_outcome="success",
+    )
+    audit.save_episode()
+    audit.prepare_episode().result()
+    audit.add_frame(frame(robot, 3))
+    raw.finalize()
+    raw.finish_capture(False)
+    audit.close()
+    before = {f.relative_to(raw.root): f.read_bytes() for f in raw.root.rglob("*") if f.is_file()}
+    target = tmp_path / "sealed-dataset"
+    with pytest.raises(ValueError, match="normally closed"):
+        convert(raw.root, target, "local/sealed-test")
+    report = convert(raw.root, target, "local/sealed-test", sealed_only=True)
+    assert (
+        report["source_episodes"] == 1
+        and report["frames"] == 3
+        and report["source"] == str(raw.root.resolve())
+    )
+    assert json.loads((target / "sealed-recovery.json").read_text())["episodes"] == [0]
+    assert json.loads((target / "demonstration-segments.json").read_text())[
+        "source_capture"
+    ] == str(raw.root.resolve())
+    assert before == {
+        f.relative_to(raw.root): f.read_bytes() for f in raw.root.rglob("*") if f.is_file()
+    }
+    evidence = next((target / "telemetry").glob("*/events.jsonl"))
+    outcomes = [r for ln in evidence.open() if (r := json.loads(ln))["event"] == "episode_outcome"]
+    assert [r["task_outcome"] for r in outcomes] == ["success"]

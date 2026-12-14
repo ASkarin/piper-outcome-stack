@@ -47,6 +47,8 @@ class EpisodeControls:
         layout_description=None,
         split=None,
         task_goal=None,
+        context=None,
+        task_contexts=None,
     ):
         self.control, self.events, self.terminal, self.emit = control, events, terminal, emit
         self.phase = None
@@ -58,6 +60,8 @@ class EpisodeControls:
         self.layout_description = layout_description
         self.split = split
         self.task_goal = task_goal
+        self.context = context
+        self.task_contexts = task_contexts or {}
         self.task_counts = {k: dict(success=0, failure=0, cancelled=0) for k in self.tasks}
         self.task_id = None
         self.task = None
@@ -72,8 +76,9 @@ class EpisodeControls:
             counts = self.task_counts[key]
             saved = sum(counts.values())
             goal = "" if self.task_goal is None else f"/{self.task_goal}"
+            label = self.task_contexts[key]["start_id"] if self.task_contexts else task
             rows.append(
-                f"{key}：{task} 保存{saved}{goal}｜成功{counts['success']} "
+                f"{key}：{label} 保存{saved}{goal}｜成功{counts['success']} "
                 f"失败{counts['failure']} 取消{counts['cancelled']}"
             )
         return "\n".join(rows)
@@ -107,15 +112,29 @@ class EpisodeControls:
             "finalizing": "[正在退出] 正在完成数据收尾，请等待；B急停仍有效。",
         }
         if phase == "preparing" and self.tasks:
+            if self.task_contexts:
+                self.context = self.position = self.task_id = self.task = None
+            heading = "选择本回合起点" if self.task_contexts else f"布局 {self.position}"
+            has_context = self.context or self.task_contexts
             messages[phase] = (
-                f"[准备] 布局 {self.position}｜{pose_keys}。\n"
+                f"[准备] {heading}｜{pose_keys}。\n"
                 + (f"{self.layout_description}\n" if self.layout_description else "")
                 + (f"本会话用途：{self.split}\n" if self.split else "")
                 + self.task_progress()
                 + "\n"
-                + "松开LB并回中，等待保持确认；复位两个物块，再输入任务编号开始：\n"
-                + "\n".join(f"{key}：{task}" for key, task in self.tasks.items())
-                + "\nq：退出并保留已保存回合。左右以固定相机画面为准。"
+                + (
+                    "松开LB并回中，等待保持确认；按本技能起始条件就位，再输入任务编号：\n"
+                    if has_context
+                    else "松开LB并回中，等待保持确认；复位两个物块，再输入任务编号开始：\n"
+                )
+                + "\n".join(
+                    f"{key}：{self.task_contexts[key]['start_condition']}"
+                    if self.task_contexts
+                    else f"{key}：{task}"
+                    for key, task in self.tasks.items()
+                )
+                + "\nq：退出并保留已保存回合。"
+                + ("" if has_context else "左右以固定相机画面为准。")
             )
         if phase == "recording":
             messages[phase] += "\n回车也可结束本回合。"
@@ -123,8 +142,8 @@ class EpisodeControls:
                 "\n松LB自动暂停示范数据；重新按LB操作时自动恢复。任务需要保持时按住LB并让摇杆回中。"
             )
             if self.tasks:
-                messages[phase] += (
-                    f"\n布局 {self.position}｜任务 {self.task_id}：{self.task}（相机画面左/右）"
+                messages[phase] += f"\n布局 {self.position}｜任务 {self.task_id}：{self.task}" + (
+                    "" if self.context else "（相机画面左/右）"
                 )
         if phase == "review":
             messages[phase] = (
@@ -133,6 +152,9 @@ class EpisodeControls:
                 "r：放弃重录；q：放弃本次并退出。回车不作决定。"
             )
         operator_message(messages[phase])
+        if self.context and phase in ("preparing", "review"):
+            key = "start_condition" if phase == "preparing" else "success_description"
+            operator_message(self.context[key])
         if phase == "preparing":
             operator_message("fine / normal：松LB、回中并保持确认后选择精细/常规档。")
         if phase == "preparing" and self.control.gripper_target is None:
@@ -210,7 +232,8 @@ class EpisodeControls:
             hold=raw["hold"],
             neutral=raw["neutral"],
             conflicting=any(
-                raw.get(k, False) for k in ("mode_switch", "translation_switch", "home", "work")
+                raw.get(k, False)
+                for k in ("mode_switch", "translation_switch", "precision_switch", "home", "work")
             ),
         )
 
@@ -249,7 +272,10 @@ class EpisodeControls:
         selected_task = self.phase == "preparing" and line in self.tasks
         if selected_task:
             selected_id = line
-            line = "start " + self.position
+            position = (
+                self.task_contexts[selected_id]["start_id"] if self.task_contexts else self.position
+            )
+            line = "start " + position
         parts = line.split(maxsplit=2)
         if not parts:
             return
@@ -286,6 +312,8 @@ class EpisodeControls:
             if selected_task:
                 self.task_id = selected_id
                 self.task = self.tasks[selected_id]
+                if self.task_contexts:
+                    self.context = self.task_contexts[selected_id]
             request = ("start",)
         elif self.phase == "recording" and line == "end":
             request = ("end",)
@@ -334,7 +362,7 @@ class EpisodeControls:
                     else "该命令无需附加参数。"
                 )
             if self.tasks and self.phase == "preparing" and ready:
-                hint = "复位物块后输入上方任务编号；q退出。"
+                hint = "按本任务起始条件就位后输入上方任务编号；q退出。"
             operator_message(f"[未执行] {hint}")
             return
         self.request = request
@@ -354,6 +382,9 @@ def run_interactive_episodes(
     layout_description=None,
     split=None,
     task_goal=None,
+    context=None,
+    task_contexts=None,
+    target_precision=None,
 ):
     """SDK traffic remains in the ordinary loop; workers only save/discard/finalize."""
     terminal = TerminalCommands() if terminal is None else terminal
@@ -370,6 +401,8 @@ def run_interactive_episodes(
         layout_description=layout_description,
         split=split,
         task_goal=task_goal,
+        context=context,
+        task_contexts=task_contexts,
     )
     processor = loop_args["teleop_action_processor"]
 
@@ -393,7 +426,14 @@ def run_interactive_episodes(
                 raw.get("hold", True)
                 or not raw.get("neutral", False)
                 or any(
-                    raw.get(k, False) for k in ("mode_switch", "translation_switch", "home", "work")
+                    raw.get(k, False)
+                    for k in (
+                        "mode_switch",
+                        "translation_switch",
+                        "precision_switch",
+                        "home",
+                        "work",
+                    )
                 )
             ):
                 ui.request = None
@@ -437,9 +477,12 @@ def run_interactive_episodes(
                 ui.job = None
 
         count = 0
+        goal_label = (
+            "已保存回合" if target_precision is None else f"{target_precision} 有效成功示范"
+        )
         try:
             while count < ds.num_episodes:
-                operator_message(f"[本次进度] 已保存 {count}/{ds.num_episodes} 回合，可提前退出。")
+                operator_message(f"[本次进度] {goal_label} {count}/{ds.num_episodes}，可提前退出。")
                 ui.preparation = audit.prepare_episode()
                 loop("preparing")
                 if ui.request and ui.request[0] == "quit":
@@ -452,14 +495,18 @@ def run_interactive_episodes(
                 audit.emit("recording_gripper_reference", **reference)
                 if tasks:
                     args["single_task"] = ui.task
-                audit.emit(
-                    "episode_started",
-                    episode_index=audit.dataset.num_episodes,
-                    attempt=audit.attempt,
+                episode_labels = dict(
                     position_id=ui.position,
                     intended_split=split,
                     task_id=ui.task_id,
                     task=ui.task if tasks else loop_args.get("single_task"),
+                    **({"task_context": ui.context} if ui.context else {}),
+                )
+                audit.emit(
+                    "episode_started",
+                    episode_index=audit.dataset.num_episodes,
+                    attempt=audit.attempt,
+                    **episode_labels,
                 )
                 loop("recording", recording=True)
                 loop("review")
@@ -474,16 +521,39 @@ def run_interactive_episodes(
                     continue
                 index, attempt = audit.dataset.num_episodes, audit.attempt
                 frames = len(audit.pending)
+                batch_info = {}
+                data_valid = bool(frames)
+                counts_toward_goal = True
+                if target_precision is not None:
+                    eligible = audit.demonstration.eligible_frames
+                    by_precision = dict(audit.demonstration.eligible_frames_by_precision)
+                    if sum(by_precision.values()) != eligible:
+                        raise ValueError(
+                            "targeted collection requires precision on every eligible frame"
+                        )
+                    precision = (
+                        "mixed"
+                        if len(by_precision) > 1
+                        else next(iter(by_precision), control.precision)
+                    )
+                    batch_info = dict(
+                        precision=precision,
+                        eligible_frames=eligible,
+                        eligible_frames_by_precision=by_precision,
+                    )
+                    data_valid = eligible > 0
+                    counts_toward_goal = (
+                        request[1] == "success" and by_precision.get(target_precision, 0) > 0
+                    )
                 audit.emit(
                     "episode_save_requested",
                     episode_index=index,
                     attempt=attempt,
-                    position_id=ui.position,
-                    intended_split=split,
-                    task_id=ui.task_id,
-                    task=ui.task if tasks else loop_args.get("single_task"),
+                    **episode_labels,
                     task_outcome=request[1],
                     note=request[2],
+                    data_valid=data_valid,
+                    **batch_info,
                 )
                 save_started = time.monotonic()
 
@@ -494,13 +564,11 @@ def run_interactive_episodes(
                             "episode_outcome",
                             episode_index=index,
                             attempt=attempt,
-                            position_id=ui.position,
-                            intended_split=split,
-                            task_id=ui.task_id,
-                            task=ui.task if tasks else loop_args.get("single_task"),
+                            **episode_labels,
                             task_outcome=request[1],
                             note=request[2],
-                            data_valid=True,
+                            data_valid=data_valid,
+                            **batch_info,
                             save_duration_s=time.monotonic() - save_started,
                         )
                     audit.flush()
@@ -508,11 +576,12 @@ def run_interactive_episodes(
                 job("saving", seal)
                 save_elapsed = time.monotonic() - save_started
                 if frames:
-                    count += 1
+                    if counts_toward_goal:
+                        count += 1
                     if tasks:
                         ui.note_saved(request[1])
                     operator_message(
-                        f"[原始回合已保存] 本次第 {count} 回合｜{frames} 帧｜封存 {save_elapsed:.1f} 秒。可开始下一起点。",
+                        f"[原始回合已保存] 第 {index + 1} 回合｜{frames} 帧｜封存 {save_elapsed:.1f} 秒。",
                     )
                 else:
                     operator_message(
@@ -521,6 +590,8 @@ def run_interactive_episodes(
 
             if tasks:
                 operator_message(ui.task_progress())
+            if target_precision is not None:
+                operator_message(f"[本次进度] {goal_label} {count}/{ds.num_episodes}。")
             job("finalizing", audit.dataset.finalize)
         finally:
             control.recording_phase = None

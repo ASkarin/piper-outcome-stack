@@ -4,14 +4,17 @@ Raw frames are never removed. The same rule annotates live telemetry and builds
 the offline conversion map, including existing captures with transient reasons.
 """
 
-import json
 from pathlib import Path
+
+from .raw_io import iter_jsonl
 
 
 class DemonstrationTracker:
     def __init__(self):
         self.protection_reason = None
         self.previous_eligible = True
+        self.eligible_frames = 0
+        self.eligible_frames_by_precision = {}
         self.segment_id = 0
 
     def observe(self, action):
@@ -37,6 +40,13 @@ class DemonstrationTracker:
         if eligible and not self.previous_eligible:
             self.segment_id += 1
         self.previous_eligible = eligible
+        self.eligible_frames += int(eligible)
+        if eligible and "precision" in action:
+            precision = action["precision"]
+            if precision not in ("normal", "fine"):
+                raise ValueError(f"unknown recorded Xbox precision: {precision!r}")
+            counts = self.eligible_frames_by_precision
+            counts[precision] = counts.get(precision, 0) + 1
         return {
             "eligible": eligible,
             "segment_id": self.segment_id,
@@ -49,8 +59,7 @@ def segments_from_telemetry(root):
     """Map saved attempts to contiguous eligible ranges; exclude discarded attempts."""
     groups, saved = {}, {}
     for path in sorted((Path(root) / "telemetry").glob("*/events.jsonl")):
-        for line in path.open():
-            event = json.loads(line)
+        for event in iter_jsonl(path):
             if event["event"] not in ("frame_pending", "episode_saved"):
                 continue
             key = (path.parent.name, event["episode_index"], event["attempt"])

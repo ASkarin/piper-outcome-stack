@@ -2,10 +2,12 @@
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import tempfile
 
@@ -40,6 +42,25 @@ B_LAYOUTS = {
     "1": "相机画面取物区：绿色在上方原取物点，六边形在下方原取物点",
     "2": "相机画面取物区：六边形在上方原取物点，绿色在下方原取物点",
 }
+
+
+def verify_smolvla_bundle(bundle, model):
+    """Like ACT verify-only, inspect fixed assets instead of loading GPU models."""
+    freeze = load(bundle / "freeze.json")
+    if model not in freeze["models"] or not freeze.get("files"):
+        raise ValueError("模型或文件清单不在已固化SmolVLA资产中")
+    for item in freeze["files"]:
+        if item.get("model") not in (None, model):
+            continue
+        path = Path(item["path"])
+        path = path if path.is_absolute() else bundle / path
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+        if path.stat().st_size != item["bytes"] or digest.hexdigest() != item["sha256"]:
+            raise ValueError(f"Frozen SmolVLA asset changed: {path}")
+    return freeze
 
 
 def configure_b_session(cfg, args):
@@ -78,8 +99,84 @@ def configure_b_session(cfg, args):
     return cfg
 
 
+def require_storage_mount(storage, *, path=None):
+    target = ["-M", storage["ssd_mount"]] if path is None else ["-T", str(path)]
+    mounted = subprocess.run(
+        ["findmnt", "-rn", *target, "-o", "UUID"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if mounted.returncode != 0 or mounted.stdout.strip() != storage["ssd_uuid"]:
+        raise ValueError(
+            f"采集SSD未挂载到 {path or storage['ssd_mount']}（预期UUID {storage['ssd_uuid']}）。"
+            "请在控制机终端核对存储卷。"
+        )
+
+
 def execute(args, profile):
     cli = str(Path(profile["python"]).parent / "piper-outcome-stack")
+    if args.command == "smolvla":
+        if "smolvla_bundle" not in profile:
+            raise ValueError("尚未配置已固化的 smolvla_bundle")
+        bundle = Path(profile["smolvla_bundle"])
+        freeze = verify_smolvla_bundle(bundle, args.model)
+        if args.model not in freeze["models"] or args.skill not in freeze["tasks"]:
+            raise ValueError("模型或技能不在已固化SmolVLA清单中")
+        if args.verify_only:
+            print("Frozen SmolVLA assets verified; no model loading or hardware I/O.")
+            return 0
+        command = [
+            profile["python"],
+            str(bundle / "run-policy.py"),
+            "run",
+            args.model,
+            args.skill,
+            args.layout,
+        ]
+        return subprocess.call(command)
+    if args.command == "c":
+        if "record_c_config" not in profile:
+            raise ValueError("尚未配置采集入口 record_c_config")
+        config_path = profile["record_c_config"]
+        if args.model != "original":
+            config_path = profile.get("c_policy_configs", {}).get(args.model)
+            if (
+                not config_path
+                or load(Path(config_path)).get("policy", {}).get("variant") != args.model
+            ):
+                raise ValueError(f"C 尚未配置 {args.model} 候选")
+        run = new_run(profile, "task-c")
+        output = run / "trial.json"
+        command = [
+            profile["python"],
+            "-m",
+            "piper_outcome_stack.task_c",
+            args.mode,
+            "--config",
+            config_path,
+            "--output",
+            str(output),
+        ]
+        if "c_execution_safety_path" in profile:
+            command += ["--safety-path", profile["c_execution_safety_path"]]
+        if args.mode == "check":
+            return subprocess.call(command)
+        from provenance import capture
+
+        capture(profile, run)
+        code = logged(["sudo", "piper-socketcan", "exec", "--", *command], run)
+        if output.exists() and load(output).get("hardware_io"):
+            subprocess.call(
+                [
+                    profile["python"],
+                    "-m",
+                    "piper_outcome_stack.policy_trials",
+                    "prompt",
+                    str(output),
+                ]
+            )
+        return code
     if args.command == "act":
         bundle = Path(profile["act_bundle"])
         command = [profile["python"], str(bundle / "run.py"), args.skill, args.layout]
@@ -89,21 +186,19 @@ def execute(args, profile):
     if args.command in ("status", "link", "firmware", "limits", "acceleration"):
         return subprocess.call(["sudo", "-n", "/usr/local/sbin/piper-query", args.command])
     if args.command == "record":
-        if getattr(args, "mode", "a") != "b" and (
-            getattr(args, "layout", None) or getattr(args, "split", None)
+        mode = getattr(args, "mode", "a")
+        if (mode == "a" and getattr(args, "split", None)) or (
+            mode != "b" and getattr(args, "layout", None)
         ):
-            raise ValueError("--layout/--split仅用于B采集")
-        root = Path(profile["raw_parent"])
-        mounted = subprocess.run(
-            ["findmnt", "-rn", "-M", profile["ssd_mount"], "-o", "UUID"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if mounted.returncode != 0 or mounted.stdout.strip() != profile["ssd_uuid"]:
-            raise ValueError(
-                f"采集SSD未挂载到 {profile['ssd_mount']}（预期UUID {profile['ssd_uuid']}）；"
-                "请在控制机终端挂载后再试。尚未连接设备。"
+            raise ValueError("--layout仅用于B采集；--split用于B/C采集")
+        storage = profile.get("record_c_storage", profile) if mode == "c" else profile
+        root = Path(storage["raw_parent"])
+        require_storage_mount(storage)
+        if storage is not profile:
+            # This C raw folder is provisioned on the explicitly chosen volume.
+            require_storage_mount(storage, path=root)
+            print(
+                f"C 原始数据暂存于 {root}，当前可用 {shutil.disk_usage(root).free / 2**30:.1f} GiB。"
             )
         try:
             root.mkdir(parents=True, exist_ok=True)
@@ -113,21 +208,34 @@ def execute(args, profile):
                 os.fsync(probe.fileno())
         except OSError as exc:
             raise ValueError(f"采集SSD不可写：{root}：{exc}；尚未连接设备。") from exc
-        mode = getattr(args, "mode", "a")
-        config_key = "record_b_config" if mode == "b" else "record_config"
+        config_key = {"a": "record_config", "b": "record_b_config", "c": "record_c_config"}[mode]
         if config_key not in profile:
-            raise ValueError("尚未配置B采集入口 record_b_config")
+            raise ValueError(f"尚未配置采集入口 {config_key}")
         cfg = load(profile[config_key])
         if mode == "b":
             if not cfg.get("recording_tasks"):
                 raise ValueError("B采集配置缺少任务菜单")
             cfg = configure_b_session(cfg, args)
-            root = root / "task-b"
-            root.mkdir(exist_ok=True)
-        run = new_run(profile, "record-b" if mode == "b" else "record")
+        elif mode == "c":
+            from piper_outcome_stack.task_c import configure_recording
+
+            cfg = configure_recording(cfg, args.split or "train")
+            print(
+                f"Push-T {cfg['recording_split']}｜准备界面逐回合选择起点 1 / 2 / 3｜初始常规档 100%｜"
+                f"本会话目标 {cfg['dataset']['num_episodes']} 条含有效精细档操作的成功示范。"
+            )
+        if mode in ("b", "c"):
+            root = root / ("task-" + mode)
+            if mode == "c":
+                root = root / cfg["recording_split"]
+            root.mkdir(parents=True, exist_ok=True)
+        run = new_run(profile, "record-" + mode if mode in ("b", "c") else "record")
         cfg["raw_root"] = str(root / run.name)
         cfg["dataset"]["root"] = str(
-            Path(profile["dataset_parent"]) / ("task-b" if mode == "b" else "") / run.name
+            Path(profile["dataset_parent"])
+            / ("task-" + mode if mode in ("b", "c") else "")
+            / (cfg["recording_split"] if mode == "c" else "")
+            / run.name
         )
         cfg["dataset"]["repo_id"] = "local/xbox-" + run.name
         cfg["resume"] = False
@@ -178,6 +286,8 @@ def execute(args, profile):
     cfg = load(Path(args.session) / "config.json")
     ds = cfg["dataset"]
     if args.command == "convert":
+        if Path(ds["root"]).is_relative_to(Path(profile["ssd_mount"])):
+            require_storage_mount(profile)
         command = [
             cli,
             "xbox-convert",
@@ -214,13 +324,25 @@ def main(argv=None):
     )
     sub = parser.add_subparsers(dest="command", required=True)
     record = sub.add_parser("record")
-    record.add_argument("mode", nargs="?", choices=("a", "b"), default="a")
+    record.add_argument("mode", nargs="?", choices=("a", "b", "c"), default="a")
     record.add_argument("--layout", choices=("1", "2"))
     record.add_argument("--split", choices=("train", "development"))
     act = sub.add_parser("act", help="Run the selected frozen ACT bundle")
     act.add_argument("skill", choices=("green-left", "green-right", "blue-left", "blue-right"))
     act.add_argument("layout", choices=("1", "2"))
     act.add_argument("--verify-only", action="store_true")
+    smolvla = sub.add_parser("smolvla", help="Run the frozen 50k original/flat RTC bundle")
+    smolvla.add_argument("model", choices=("original", "flat"))
+    smolvla.add_argument("skill", choices=("green-left", "green-right", "blue-left", "blue-right"))
+    smolvla.add_argument("layout", choices=("1", "2"))
+    smolvla.add_argument("--verify-only", action="store_true")
+    task_c = sub.add_parser(
+        "c", help="Check a Push-T policy or run from the configured A work pose"
+    )
+    task_c.add_argument("mode", choices=("check", "run"))
+    task_c.add_argument(
+        "model", nargs="?", choices=("original", "flat", "act", "smolvla"), default="original"
+    )
     for name in ("recover", "status", "link", "firmware", "limits", "acceleration"):
         sub.add_parser(name)
     for name in ("convert", "audit", "pauses"):

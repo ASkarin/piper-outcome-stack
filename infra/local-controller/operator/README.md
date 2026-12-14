@@ -9,6 +9,8 @@ No service, CAN setup, new backend or sudo permission is installed.
 |---|---|
 | `piper act SKILL 1` | Run the configured fixed ACT bundle; `--verify-only` checks assets without device I/O. |
 | `piper record` | New Xbox raw capture; existing LB/X/RB/A/Y/B controls. |
+| `piper record c` | Push-T 训练示范。准备界面每回合输入 1、2、3 选择起点 01、02、03，合计 50 条有效成功示范，可提前退出。 |
+| `piper record c --split development` | 独立开发会话，使用相同的起点菜单，合计 6 条有效成功示范。 |
 | `piper record b --split train` | B training capture: choose layout, then choose a task for each episode. |
 | `piper record b --split development` | B development capture in a separate session: choose layout, then task. |
 | `piper status` | Fixed passive status query. |
@@ -45,15 +47,18 @@ piper --help
 
 Shell routing tests use fake subprocesses and never access hardware.
 
-## Default capture, approved 2026-09-20
+## Default Xbox capture
 
 Use `piper record` without a trial profile: control and Dataset are 50 Hz, the
-D435 streams 640×480 RGBD at 60 fps. The default remains 20 attempts (five per
+D435 streams 640×480 RGB at 60 fps. Since 2026-11-21, the active A/B/C capture
+profiles save RGB, state and action with the depth stream disabled. Task A allows 20 attempts (five per
 P1–P4), up to 180 seconds per attempt, with failures retained separately. Each
 invocation creates an independent session; it does not resume or mix old 20 Hz data.
 New default raw/Dataset sessions use the SSD `piper-data/raw/xbox-50hz` and
 `piper-data/datasets/xbox-50hz` directories. Existing datasets and run snapshots
 keep their original rates and semantics.
+
+Stage C uses the `record_c_storage` entry in the operator profile when a dedicated raw volume is configured. The controller currently stages its new C raw sessions on the internal NVMe. The Dataset destination is still on the external SSD. Each session records both resolved paths.
 
 The gripper reference is time-based, capped at 120 mm/s, with 1.2 m/s² ramp and
 8 mm lead. A/Y use incremental full-route validation while holding. Per-cycle
@@ -66,7 +71,7 @@ This change does not automatically start capture, replay, conversion or training
 
 ## Fine control and demonstration pauses, 2026-10-10
 
-In the `piper record` or `piper record b` operator terminal, use `fine` or
+In the `piper record` preparation menu for A, B, or C, use `fine` or
 `normal` in preparation, before selecting the task. Release LB and the mode/pose buttons,
 center sticks/triggers, and wait for confirmed hold before switching. No command
 is queued if these conditions are not met. The next movement still needs a fresh
@@ -75,8 +80,8 @@ with the current 50Hz defaults this is 1.25mm/tick (62.5mm/s per coordinate),
 0.25degree/tick and 3mm lead per coordinate. The deadzone is applied to the raw
 joystick axes before this gain, so selecting fine does not change its threshold.
 Gripper generation and A/Y preset
-trajectories retain their existing parameters. Normal is the initial setting;
-the selected gain persists across episodes and is saved in action telemetry.
+trajectories retain their existing parameters. All manual Xbox sessions start in normal, including A/B/C. Across standalone Xbox teleoperation and A/B/C recording, X selects the translation strategy and Menu (≡) switches normal/fine.
+The selected gain persists across episodes and is saved in action telemetry.
 
 During recording, data eligibility follows the existing LB permission without
 keyboard interaction. Releasing LB invokes the existing hold and automatically
@@ -88,9 +93,7 @@ these frames remain eligible. Initial menu/typing delay and delay before `end`
 are excluded while LB permission is not active. A protective input rejection
 still excludes frames until a new permitted SDK command succeeds.
 
-`fine`/`normal` are selected before recording and persist across episodes. There
-is no `pause`/`resume` keyboard command during recording and no gain switch to
-type mid-task. Releasing LB still requires confirmed hold, neutral inputs and a
+Keyboard gain selection is available in preparation. Menu (≡) also toggles gain during manual teleoperation or a recording episode after LB release, neutral controls and confirmed hold. The selected gain persists across episodes. Releasing LB still requires confirmed hold, neutral inputs and a
 fresh LB press before movement. B-stop behavior is unchanged.
 
 With LB continuously held, brief stick centering captures one current joint hold
@@ -215,3 +218,18 @@ training. ACT and SmolVLA share the same source episodes and split grouping.
 ## Stage2 interface freeze (2026-10-17)
 
 The explicit `act_bundle` profile field selects the immutable controller bundle. See `docs/operations/stage2_interface_contract_20261017.md`. No automatic success labels or motion are created by verification.
+
+## 2026-10-30：固化SmolVLA与C软件准备
+
+收尾的两组050000模型及原RTC源码继续使用原目录，profile增加`smolvla_bundle`。常用入口与ACT一样委托冻结资产：
+
+```bash
+piper smolvla original green-left 1 --verify-only
+piper smolvla flat blue-right 2 --verify-only
+piper smolvla original green-left 1
+piper smolvla flat blue-right 2
+```
+
+verify-only核对freeze.json中的资产身份，不加载模型或连接设备；实际run仍调用原run-policy.py，保持两模型、四模板、两布局及原操作者启动行为。原56次记录不改写。无默认模型替换，也不把这两组B模型称为已训练的C模型。
+
+2026-11-21，正式 C 为 Push‑T。直接使用 `piper record c`、`piper record c --split development`、`piper c check` 和 `piper c run`，场景与模型通过活动 profile 的 record_c_config 绑定。模型检查与运行需要实际 C checkpoint。详见[阶段 C 操作说明](../../../docs/operations/piper_task_c.md)。

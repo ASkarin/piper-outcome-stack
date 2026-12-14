@@ -18,6 +18,12 @@ import numpy as np
 from .raw_io import write_json
 
 
+# 1.28 s at 50 Hz, about 56 MiB for the current RGB stream. Metadata stays ordered.
+MAX_PENDING_FRAMES = 64
+PAYLOAD_WORKERS = 4
+MAX_PENDING_JOBS = 4 * MAX_PENDING_FRAMES
+
+
 class RawFrames:
     is_raw = True
     image_writer = None
@@ -59,13 +65,21 @@ class RawFrames:
             for p in self.root.glob("attempts/*/result.json")
         )
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="xbox-raw-writer")
+        self.payload_pool = ThreadPoolExecutor(
+            max_workers=PAYLOAD_WORKERS, thread_name_prefix="xbox-payload"
+        )
         self.pending = deque()
         self._queue_lock = threading.RLock()
         self._writer_error = None
         self._queue_error = None
         self._closed = False
         self.preparation = None
-        # Start the one worker before any hardware connection.
+        # Create the payload threads before a control tick has to enqueue its first camera frame.
+        ready = threading.Event()
+        warmups = [self.payload_pool.submit(ready.wait) for _ in range(PAYLOAD_WORKERS)]
+        ready.set()
+        for future in warmups:
+            future.result()
         self.pool.submit(lambda: None).result()
         self.path = self.stream = None
         self.frames = 0
@@ -80,20 +94,25 @@ class RawFrames:
             while self.pending and self.pending[0][0].done():
                 self.pending.popleft()[0].result()
 
-    def submit_io(self, fn, *args, frame=False):
+    def submit_io(self, fn, *args, frame=False, payload=None):
         """Never wait for disk capacity on the caller/control thread."""
         with self._queue_lock:
             self.check_writer()
             if self._closed:
                 raise RuntimeError("raw writer is closed")
-            if len(self.pending) >= 32 or (
-                frame and sum(is_frame for _, is_frame in self.pending) >= 8
+            if len(self.pending) >= MAX_PENDING_JOBS or (
+                frame and sum(is_frame for _, is_frame in self.pending) >= MAX_PENDING_FRAMES
             ):
+                pending_frames = sum(is_frame for _, is_frame in self.pending)
                 error = RuntimeError(
-                    "raw writer queue full; no frames dropped; episode cannot be saved"
+                    f"raw writer queue full ({pending_frames}/{MAX_PENDING_FRAMES} frames, "
+                    f"{len(self.pending)}/{MAX_PENDING_JOBS} jobs); current attempt cannot be saved"
                 )
                 self._queue_error = error
                 raise error
+
+            # Reserve queue capacity before issuing any writes for this frame.
+            payload_future = self.payload_pool.submit(payload) if payload is not None else None
 
             def run():
                 try:
@@ -101,6 +120,8 @@ class RawFrames:
                         error = self._writer_error
                     if error is not None:
                         raise error
+                    if payload_future is not None:
+                        return fn(payload_future.result(), *args)
                     return fn(*args)
                 except BaseException as exc:
                     with self._queue_lock:
@@ -171,8 +192,9 @@ class RawFrames:
         path, index = self.path, self.frames
         enqueued = time.monotonic()
 
-        def store():
+        def write_payload():
             started, cpu = time.monotonic(), time.thread_time()
+            fsync_s = 0.0
             for name, value in depth.items():
                 with (self.root / name).open("xb") as stream:
                     np.savez(stream, depth=value)  # Uncompressed, same existing format.
@@ -180,7 +202,14 @@ class RawFrames:
                 with (path / name).open("xb") as stream:
                     np.save(stream, value, allow_pickle=False)
                     stream.flush()
+                    syncing = time.monotonic()
                     os.fsync(stream.fileno())
+                    fsync_s += time.monotonic() - syncing
+            return started, time.monotonic(), time.thread_time() - cpu, fsync_s
+
+        def commit(timing):
+            started, durable, payload_cpu_s, fsync_s = timing
+            committing, cpu = time.monotonic(), time.thread_time()
             self.stream.write(
                 json.dumps(dict(frame_index=index, values=values, files=files), allow_nan=False)
                 + "\n"
@@ -194,12 +223,15 @@ class RawFrames:
                     attempt=row["attempt"],
                     queue_wait_s=started - enqueued,
                     write_wall_s=time.monotonic() - started,
-                    write_thread_cpu_s=time.thread_time() - cpu,
+                    write_thread_cpu_s=payload_cpu_s + time.thread_time() - cpu,
+                    payload_write_s=durable - started,
+                    payload_fsync_s=fsync_s,
+                    ordered_commit_wait_s=committing - durable,
                     completed_monotonic_s=time.monotonic(),
                     semantics="frame payload written; existing NPY fsync completed; episode not sealed",
                 )
 
-        self.submit_io(store, frame=True)
+        self.submit_io(commit, frame=True, payload=write_payload)
         self.frames += 1
 
     def _close_attempt(self, status):
@@ -237,8 +269,7 @@ class RawFrames:
             self.submit_io(self._close_attempt, "interrupted").result()
         except BaseException as exc:
             # Called from the save worker or after hardware disconnect, never a control tick.
-            self.pool.shutdown(wait=True)
-            self._closed = True
+            self._shutdown()
             if self.stream is not None and not self.stream.closed:
                 self.stream.close()
             if self.path is not None:
@@ -248,12 +279,17 @@ class RawFrames:
                 )
             raise
 
+    def _shutdown(self):
+        with self._queue_lock:
+            self._closed = True
+        self.pool.shutdown(wait=True)
+        self.payload_pool.shutdown(wait=True)
+
     def close(self):
         try:
             self.flush_io()
         finally:
-            self.pool.shutdown(wait=True)
-            self._closed = True
+            self._shutdown()
 
     def finish_capture(self, success):
         try:
@@ -261,19 +297,56 @@ class RawFrames:
                 self.flush_io()
             write_json(self.root / "capture.json", {"status": "closed" if success else "failed"})
         finally:
-            self.pool.shutdown(wait=True)
-            self._closed = True
+            self._shutdown()
 
 
-def convert(raw_root, output, repo_id):
+def convert(raw_root, output, repo_id, *, sealed_only=False):
+    from tempfile import TemporaryDirectory
+    from .xbox_recovery import write_sealed_telemetry
+
+    raw_root, output = Path(raw_root), Path(output)
+    status = json.loads((raw_root / "capture.json").read_text())["status"]
+    if not sealed_only:
+        if status != "closed":
+            raise ValueError("conversion requires a normally closed raw capture")
+        return _convert(raw_root, output, repo_id, telemetry_root=raw_root)
+    if status != "failed":
+        raise ValueError("sealed-only conversion requires an ended failed capture")
+    selected = {}
+    for path in (raw_root / "attempts").iterdir():
+        result = json.loads((path / "result.json").read_text())
+        if result["status"] == "saved":
+            index = result["episode_index"]
+            if index in selected:
+                raise ValueError("ambiguous sealed episode")
+            selected[index] = path, result
+    if not selected or sorted(selected) != list(range(len(selected))):
+        raise ValueError("sealed-only conversion requires contiguous saved episode indices")
+    with TemporaryDirectory(prefix="piper-sealed-telemetry-") as temporary:
+        metadata = Path(temporary)
+        write_sealed_telemetry(raw_root, metadata, selected, {i: i for i in selected})
+        report = _convert(raw_root, output, repo_id, telemetry_root=metadata)
+    write_json(
+        output / "sealed-recovery.json",
+        dict(
+            status="complete",
+            source=str(raw_root.resolve()),
+            original_capture_status=status,
+            excluded_unsealed=True,
+            episodes=sorted(selected),
+            raw_frames=sum(result["frames"] for _, result in selected.values()),
+            retained_frames=report["frames"],
+        ),
+    )
+    return report
+
+
+def _convert(raw_root, output, repo_id, *, telemetry_root):
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
     from lerobot.configs.video import RGBEncoderConfig, DepthEncoderConfig
     from .action_audit import verify_telemetry
     from .episode_save import compress_depth_file
 
-    raw_root, output = Path(raw_root), Path(output)
-    if json.loads((raw_root / "capture.json").read_text())["status"] != "closed":
-        raise ValueError("conversion requires a normally closed raw capture")
     spec = json.loads((raw_root / "raw.json").read_text())
     if spec["schema"] != "piper-xbox-raw-v1":
         raise ValueError("not Xbox raw data")
@@ -291,11 +364,11 @@ def convert(raw_root, output, repo_id):
     for key, cls in (("rgb_encoder", RGBEncoderConfig), ("depth_encoder", DepthEncoderConfig)):
         if options.get(key) is not None:
             options[key] = cls(**options[key])
-    from .xbox_recovery import audit_raw
+    from .xbox_recovery import RawDatasetView
     from .demonstration_segments import segments_from_telemetry
 
-    audit_raw(raw_root)
-    selection = segments_from_telemetry(raw_root)
+    verify_telemetry(telemetry_root, RawDatasetView(raw_root))
+    selection = segments_from_telemetry(telemetry_root)
     if not selection["segments"]:
         raise ValueError("capture has no eligible continuous demonstration segments")
     by_episode = {}
@@ -349,7 +422,7 @@ def convert(raw_root, output, repo_id):
     finally:
         ds.finalize()
     encoding_s = time.monotonic() - started
-    shutil.copytree(raw_root / "telemetry", output / "telemetry")
+    shutil.copytree(telemetry_root / "telemetry", output / "telemetry")
     compression_started = time.monotonic()
     for path in (output / "telemetry").glob("*/raw_depth/*/*.npz"):
         compress_depth_file(path, "npz")
@@ -375,7 +448,9 @@ def convert(raw_root, output, repo_id):
     )
     from .pause_review import candidates
 
-    write_json(output / "pause-candidates.json", candidates(raw_root))
+    pauses = candidates(raw_root if telemetry_root == raw_root else output)
+    pauses["source"] = str(raw_root.resolve())
+    write_json(output / "pause-candidates.json", pauses)
     write_json(output / "xbox-conversion.json", report)
     return report
 
@@ -385,6 +460,16 @@ def main(argv=None):
     parser.add_argument("--raw-root", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--repo-id", required=True)
+    parser.add_argument(
+        "--sealed-only",
+        action="store_true",
+        help="Recover and convert only sealed episodes of an ended failed capture",
+    )
     args = parser.parse_args(argv)
-    print(json.dumps(convert(args.raw_root, args.output, args.repo_id), indent=2))
+    print(
+        json.dumps(
+            convert(args.raw_root, args.output, args.repo_id, sealed_only=args.sealed_only),
+            indent=2,
+        )
+    )
     return 0

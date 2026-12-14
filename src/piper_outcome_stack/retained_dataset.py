@@ -60,13 +60,30 @@ def segmented_indices(segments, source_starts, source_ends):
 class RetainedDataset(Dataset):
     """Concatenate frozen source views; future actions stop at each episode boundary."""
 
-    def __init__(self, sources, *, chunk_size=50, repo_id="local/piper-retained"):
+    image_transform = None
+
+    def __init__(
+        self,
+        sources,
+        *,
+        chunk_size=50,
+        repo_id="local/piper-retained",
+        arm_only=False,
+        action_dim=None,
+        image_transform=None,
+    ):
         from lerobot.datasets.lerobot_dataset import LeRobotDataset
         import pandas as pd
 
         if chunk_size <= 0:
             raise ValueError("chunk size must be positive")
+        resolved_dim = (6 if arm_only else 7) if action_dim is None else action_dim
+        if resolved_dim not in (3, 6, 7):
+            raise ValueError("PiPER retained dataset requires action_dim in (3, 6, 7)")
         self.chunk_size = chunk_size
+        self.action_dim = resolved_dim
+        self.arm_only = resolved_dim in (3, 6)
+        self.image_transform = image_transform
         self.parts, self.starts, self.ends, self.lineage = [], [], [], []
         self.part_ends = []
         self.actions, self.states = [], []
@@ -131,6 +148,23 @@ class RetainedDataset(Dataset):
         self.repo_id, self.fps = repo_id, 50
         self.meta = copy(self.parts[0][0].meta)
         self.meta.info = copy(self.meta.info)
+        if self.action_dim in (3, 6):
+            self.meta.info.features = dict(self.meta.features)
+            full_names = [f"joint_{i}.pos" for i in range(1, 7)]
+            names = full_names[: self.action_dim]
+            for key in ("observation.state", "action"):
+                feature = self.meta.features[key]
+                if list(feature["names"]) != [*full_names, "gripper.pos"] or tuple(
+                    feature["shape"]
+                ) != (7,):
+                    raise ValueError(f"unexpected PiPER source joint order in {key}")
+                self.meta.info.features[key] = {
+                    **feature,
+                    "shape": [self.action_dim],
+                    "names": names,
+                }
+            self.states = self.states[:, : self.action_dim].copy()
+            self.actions = self.actions[:, : self.action_dim].copy()
         self.meta.info.total_frames = self.num_frames
         self.meta.info.total_episodes = self.num_episodes
         self.meta.repo_id = repo_id
@@ -160,6 +194,12 @@ class RetainedDataset(Dataset):
         local = index - (self.part_ends[part - 1] if part else 0)
         base, ids = self.parts[part]
         item = dict(base[int(ids[local])])
+        if self.image_transform is not None:
+            for key, value in list(item.items()):
+                if key.startswith("observation.images."):
+                    item[key] = self.image_transform(value)
+        if self.arm_only:
+            item["observation.state"] = torch.from_numpy(self.states[index].copy())
         if "task" in item:
             item["task_index"] = torch.full_like(
                 item["task_index"], self.task_to_index[item["task"]]
@@ -192,3 +232,13 @@ def require_disjoint_sessions(train, development):
     }
     if overlap:
         raise ValueError(f"train/development source sessions overlap: {sorted(overlap)}")
+    chains = [
+        {
+            row["task_context"]["chain_id"]
+            for row in view.lineage
+            if row.get("task_context", {}).get("chain_id")
+        }
+        for view in (train, development)
+    ]
+    if chains[0] & chains[1]:
+        raise ValueError("train/development C chains overlap")

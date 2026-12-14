@@ -11,11 +11,15 @@ import sys
 import time
 from datetime import datetime, timezone
 
+TRANSLATION_STAGE = ("translation_switch_button", "按下并松开 X 键，只操作 X 键")
+PRECISION_STAGE = ("precision_switch_button", "按下并松开三横线 ≡ 菜单键，只操作菜单键")
 STAGES = (
     ("neutral", "松开所有按键、摇杆和扳机，保持不动"),
     ("hold_button", "按下并松开要用作遥操作控制的肩键，只操作这一个键"),
     ("mode_switch_button", "按下并松开 RB 键，只操作 RB 键"),
     ("emergency_stop_button", "按下并松开 B 键，只操作 B 键"),
+    TRANSLATION_STAGE,
+    PRECISION_STAGE,
     ("left_stick_right", "左摇杆向右推到底，再回中"),
     ("left_stick_up", "左摇杆向上推到底，再回中"),
     ("right_stick_right", "右摇杆向右推到底，再回中"),
@@ -97,7 +101,7 @@ def measured_buttons(stages, keys=("hold_button", "emergency_stop_button", "mode
             raise ValueError(f"{key}: expected exactly one measured button, got {pressed}")
         result[key] = pressed[0]
     if len(set(result.values())) != len(keys):
-        raise ValueError("shoulder and B measurements selected the same button")
+        raise ValueError("measurements must identify distinct buttons")
     return result
 
 
@@ -116,7 +120,9 @@ def main(argv=None):
         "--hz", type=float, default=60, help="input sampling rate, not a robot control rate"
     )
     parser.add_argument(
-        "--buttons-only", action="store_true", help="measure neutral, LB, RB and B only"
+        "--buttons-only",
+        action="store_true",
+        help="measure neutral and the Xbox control buttons (LB, RB, B, X and Menu)",
     )
     parser.add_argument(
         "--home-only", action="store_true", help="measure neutral and Y for homing only"
@@ -127,9 +133,25 @@ def main(argv=None):
     parser.add_argument(
         "--translation-only", action="store_true", help="measure neutral and X only"
     )
+    parser.add_argument(
+        "--precision-buttons",
+        action="store_true",
+        help="measure X for translation strategy and Menu for normal/fine gain",
+    )
     args = parser.parse_args(argv)
-    if sum((args.home_only, args.buttons_only, args.work_only, args.translation_only)) > 1:
-        parser.error("select one of --home-only, --work-only or --buttons-only")
+    if (
+        sum(
+            (
+                args.home_only,
+                args.buttons_only,
+                args.work_only,
+                args.translation_only,
+                args.precision_buttons,
+            )
+        )
+        > 1
+    ):
+        parser.error("select one button measurement mode")
     if not all(math.isfinite(v) and v > 0 for v in (args.seconds, args.hz)):
         parser.error("seconds and hz must be finite and positive")
     if not args.list and (args.index is None or args.output is None):
@@ -199,24 +221,16 @@ def main(argv=None):
                 if args.work_only:
                     stages = [STAGES[0], ("work_pose_button", "按下并松开 A 键，只操作 A 键")]
                 if args.translation_only:
-                    stages = [
-                        STAGES[0],
-                        ("translation_switch_button", "按下并松开 X 键，只操作 X 键"),
-                    ]
+                    stages = [STAGES[0], TRANSLATION_STAGE]
+                if args.precision_buttons:
+                    stages = [STAGES[0], TRANSLATION_STAGE, PRECISION_STAGE]
                 for stage, instruction in stages:
                     input(f"{instruction}；准备好后按 Enter，随后采样 {args.seconds:g} 秒：")
                     result = sample_stage(pygame, joystick, args.seconds, args.hz, emit)
                     report["stages"][stage] = result
                     print(json.dumps(dict(stage=stage, **result), ensure_ascii=False))
-                report["buttons"] = (
-                    measured_buttons(report["stages"], ("translation_switch_button",))
-                    if args.translation_only
-                    else measured_buttons(report["stages"], ("home_button",))
-                    if args.home_only
-                    else measured_buttons(report["stages"], ("work_pose_button",))
-                    if args.work_only
-                    else measured_buttons(report["stages"])
-                )
+                button_stages = [key for key, _ in stages if key.endswith("_button")]
+                report["buttons"] = measured_buttons(report["stages"], button_stages)
                 report["status"] = "input_measured"
                 emit("measurement_complete", buttons=report["buttons"])
             except BaseException as exc:

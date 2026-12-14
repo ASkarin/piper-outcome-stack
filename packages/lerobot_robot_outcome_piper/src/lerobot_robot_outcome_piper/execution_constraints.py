@@ -11,12 +11,16 @@ def check_execution_target(observation, target, safety, *, last_gripper_target=N
     encoded = np.asarray(target, dtype=np.float32).astype(float).tolist()
     observation = list(observation)
     if (
-        len(encoded) != 7
+        len(encoded) not in (6, 7)
         or len(observation) != 7
         or not np.isfinite([*encoded, *observation]).all()
     ):
-        raise ValueError("execution requires finite seven-dimensional state and action")
-    q, g = encoded[:6], encoded[6]
+        raise ValueError(
+            "execution requires finite physical feedback and matching arm or arm-and-gripper targets"
+        )
+    joint_only = len(encoded) == 6
+    q = encoded[:6]
+    g = observation[6] if joint_only else encoded[6]
     for i, (value, lo, hi, step, old) in enumerate(
         zip(
             q,
@@ -36,7 +40,9 @@ def check_execution_target(observation, target, safety, *, last_gripper_target=N
     # Match robot._validate_gripper_target: only the exact already-dispatched
     # command may be retained across feedback drift/contact. Compare before
     # float32 conversion so a changed target cannot become an apparent hold.
-    retained_gripper = last_gripper_target is not None and float(target[6]) == last_gripper_target
+    retained_gripper = joint_only or (
+        last_gripper_target is not None and float(target[6]) == last_gripper_target
+    )
     if not retained_gripper and not step_within_limit(g, observation[6], safety.max_gripper_step):
         raise ValueError("candidate gripper exceeds execution step")
     mdh = list(get_mdh("piper"))

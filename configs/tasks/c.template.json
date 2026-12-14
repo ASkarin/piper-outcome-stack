@@ -1,0 +1,23 @@
+{
+  "robot": null,
+  "teleop": null,
+  "dataset": {
+    "fps": 50,
+    "episode_time_s": null,
+    "single_task": null,
+    "video": true,
+    "push_to_hub": false
+  },
+  "task_c": {
+    "position_id": "start-03",
+    "start_reference": null,
+    "goal_reference": null,
+    "duration_s": null
+  },
+  "policy": {
+    "checkpoint": null,
+    "vlm_assets": null,
+    "reference_inputs": {}
+  },
+  "export_depth": false
+}

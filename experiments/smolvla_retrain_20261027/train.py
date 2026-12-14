@@ -3,9 +3,7 @@
 """Fresh pretrained SmolVLA pair: native objective versus fixed flat temporal FM."""
 
 import argparse
-from collections import defaultdict
 from contextlib import ExitStack
-from copy import copy
 import json
 from pathlib import Path
 import sys
@@ -17,7 +15,7 @@ sys.path.insert(0, str(BASE / "source"))
 
 import numpy as np
 import torch
-from torch.utils.data import Dataset, Sampler, Subset
+from torch.utils.data import Subset
 from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
 from piper_outcome_stack.smolvla_training import (
     make_views,
@@ -25,6 +23,7 @@ from piper_outcome_stack.smolvla_training import (
     parameter_report,
     write_json,
 )
+from piper_outcome_stack.training_windows import CompleteWindows, sampler_class
 from piper_policy.smolvla_gripper import make_processors
 from piper_policy.smolvla import IMAGE_FEATURE, SmolVLAChunkPredictor
 from temporal_loss import ORIGINAL_FORWARD, objective, training_forward
@@ -33,110 +32,6 @@ from temporal_loss import ORIGINAL_FORWARD, objective, training_forward
 def require(condition, message):
     if not condition:
         raise RuntimeError(message)
-
-
-class CompleteWindows(Dataset):
-    def __init__(self, base, expected_demos):
-        self.base = base
-        self.indices, starts, ends, self.lineage = [], [], [], []
-        groups, cells = defaultdict(list), defaultdict(set)
-        for start, end, source in zip(base.starts, base.ends, base.lineage, strict=True):
-            if end - start < 50:
-                continue
-            begin = len(self.indices)
-            self.indices.extend(range(start, end - 49))
-            starts.append(begin)
-            ends.append(len(self.indices))
-            self.lineage.append(source)
-            demo = (source["source_session"], source["source_episode"])
-            cell = (source["task"], source["layout"])
-            groups[demo].extend(range(begin, len(self.indices)))
-            cells[cell].add(demo)
-        require(
-            len(groups) == expected_demos and len(cells) == 8,
-            f"complete-window demo/cell coverage differs: {len(groups)}/{len(cells)}",
-        )
-        self.weights = torch.zeros(len(self.indices), dtype=torch.float64)
-        for cell, demos in cells.items():
-            for demo in demos:
-                self.weights[groups[demo]] = 1.0 / (len(cells) * len(demos) * len(groups[demo]))
-        require(
-            bool((self.weights > 0).all()) and abs(float(self.weights.sum()) - 1) < 1e-10,
-            "sampling mass does not sum to one",
-        )
-        self.indices = np.asarray(self.indices, dtype=np.int64)
-        self.num_frames, self.num_episodes = len(self.indices), len(starts)
-        self.repo_id, self.fps = base.repo_id, base.fps
-        self.episodes, self.absolute_to_relative_idx = list(range(len(starts))), None
-        self.meta = copy(base.meta)
-        self.meta.info = copy(base.meta.info)
-        self.meta.info.total_frames = len(self)
-        self.meta.info.total_episodes = self.num_episodes
-        self.meta.episodes = dict(
-            dataset_from_index=starts,
-            dataset_to_index=ends,
-            episode_index=self.episodes,
-            length=[b - a for a, b in zip(starts, ends)],
-        )
-        self.summary = dict(
-            original_demos=len(groups),
-            complete_window_starts=len(self),
-            retained_segments=base.num_episodes,
-            eligible_segments=self.num_episodes,
-            cells=[
-                dict(task=t, layout=layout, demos=len(v), probability=1 / 8)
-                for (t, layout), v in sorted(cells.items())
-            ],
-        )
-
-    def __len__(self):
-        return len(self.indices)
-
-    def __getitem__(self, index):
-        item = self.base[int(self.indices[index])]
-        require(not bool(item["action_is_pad"].any()), "window crossed a retained segment boundary")
-        return item
-
-
-def sampler_class(training):
-    class BalancedSampler(Sampler):
-        def __init__(
-            self,
-            starts,
-            ends,
-            *,
-            episode_indices_to_use,
-            drop_n_last_frames,
-            shuffle,
-            seed,
-            absolute_to_relative_idx,
-        ):
-            require(
-                starts == training.meta.episodes["dataset_from_index"]
-                and ends == training.meta.episodes["dataset_to_index"]
-                and drop_n_last_frames == 0
-                and shuffle
-                and absolute_to_relative_idx is None,
-                "upstream sampler invocation differs from complete-window contract",
-            )
-            require(
-                episode_indices_to_use == training.episodes, "sampler episode selection differs"
-            )
-            self.seed, self.epoch = seed, 0
-
-        def __len__(self):
-            return len(training)
-
-        def __iter__(self):
-            generator = torch.Generator().manual_seed(self.seed + self.epoch)
-            self.epoch += 1
-            return iter(
-                torch.multinomial(
-                    training.weights, len(self), replacement=True, generator=generator
-                ).tolist()
-            )
-
-    return BalancedSampler
 
 
 def initial_weights(model, source):
@@ -170,7 +65,7 @@ def objective_witness(model, batch, weight):
             native, _ = ORIGINAL_FORWARD(model, batch, noise, flow_time)
             tail_gradient = torch.autograd.grad(native, model.model.action_out_proj.weight)[0]
             require(
-                torch.count_nonzero(tail_gradient[7:]) == 0,
+                torch.count_nonzero(tail_gradient[model.config.action_feature.shape[0] :]) == 0,
                 "native flow loss supervises structural output padding",
             )
             torch.set_rng_state(cpu_rng)
@@ -212,8 +107,9 @@ def padding_and_reload_witness(spec, checkpoint, training, output, live_model, p
     checks = []
 
     def checked(prefix_pad_masks, past_key_values, x_t, timestep):
-        expected = timestep[:, None, None] * torch.as_tensor(epsilon, device=x_t.device)[..., 7:]
-        error = float((x_t[..., 7:] - expected).abs().max())
+        axes = predictor.action_dim
+        expected = timestep[:, None, None] * torch.as_tensor(epsilon, device=x_t.device)[..., axes:]
+        error = float((x_t[..., axes:] - expected).abs().max())
         require(error == 0, f"inference padding left the t*epsilon path: {error}")
         checks.append(error)
         return original(prefix_pad_masks, past_key_values, x_t, timestep)
@@ -227,7 +123,7 @@ def padding_and_reload_witness(spec, checkpoint, training, output, live_model, p
     reload_error = float(abs(first - expected_prediction).max())
     repeat_error = float(abs(first - second).max())
     require(
-        first.shape == (50, 7)
+        first.shape == (50, predictor.action_dim)
         and np.isfinite(first).all()
         and reload_error <= 1e-5
         and repeat_error <= 1e-5,
@@ -262,9 +158,12 @@ def run(spec):
     root.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(4)
     raw_training, development = make_views(spec)
-    training = CompleteWindows(raw_training, 239)
+    # The archived B run uses 239/39 demonstrations in eight task-layout cells.
+    counts = spec.get("demonstrations", {"train": 239, "development": 39, "task_layout_cells": 8})
+    training = CompleteWindows(raw_training, counts["train"], counts["task_layout_cells"])
     require(
-        len({(x["source_session"], x["source_episode"]) for x in development.lineage}) == 39,
+        len({(x["source_session"], x["source_episode"]) for x in development.lineage})
+        == counts["development"],
         "development original-demo count differs",
     )
     subset = Subset(development, development.evaluation_indices(4))
@@ -273,7 +172,7 @@ def run(spec):
     cfg.policy.drop_n_last_frames = 0
     require(
         cfg.policy.max_state_dim == cfg.policy.max_action_dim == 32
-        and cfg.policy.action_feature.shape == (7,),
+        and tuple(cfg.policy.action_feature.shape) == (raw_training.actions.shape[1],),
         "physical/padded dimensions differ",
     )
     cfg.policy.num_steps = 10
@@ -302,7 +201,7 @@ def run(spec):
             train=training.summary,
             train_state_statistics=raw_training.meta.stats["observation.state"],
             train_action_statistics=raw_training.meta.stats["action"],
-            development_demos=39,
+            development_demos=counts["development"],
             development_segments=development.num_episodes,
             data_manifest_sha256=spec["data_manifest_sha256"],
         ),
@@ -332,7 +231,12 @@ def run(spec):
         return model
 
     def processors(policy_cfg, **kwargs):
-        return make_processors(policy_cfg, raw_training, "absolute")
+        return make_processors(
+            policy_cfg,
+            raw_training,
+            "absolute",
+            joint_state_std_floor_rad=spec.get("joint_state_std_floor_rad"),
+        )
 
     def update(*args, **kwargs):
         if time.monotonic() - started > spec["budget"]["max_wallclock_seconds"]:
@@ -342,20 +246,21 @@ def run(spec):
         if result["updates"] == 0:
             require(not optimizer.state, "optimizer moments were inherited")
             actions, state = model.prepare_action(batch), model.prepare_state(batch)
+            axes = model.config.action_feature.shape[0]
             require(
                 actions.shape[-1] == state.shape[-1] == 32
-                and torch.count_nonzero(actions[..., 7:])
-                == torch.count_nonzero(state[..., 7:])
+                and torch.count_nonzero(actions[..., axes:])
+                == torch.count_nonzero(state[..., axes:])
                 == 0,
                 "nonzero structural state/action padding",
             )
             result["first_batch_indices"] = batch["index"].detach().cpu().tolist()
             result["training_padding"] = dict(
-                real_dim=7,
+                real_dim=axes,
                 padded_dim=32,
                 zero_state_tail=True,
                 zero_action_target_tail=True,
-                loss_dimensions=7,
+                loss_dimensions=axes,
             )
             if spec["witness"]:
                 result["objective_witness"] = objective_witness(
@@ -417,7 +322,7 @@ def run(spec):
         require(result["updates"] == cfg.steps, "fixed update budget not completed")
         checkpoint = output / "checkpoints" / f"{cfg.steps:06d}" / "pretrained_model"
         if spec["witness"]:
-            pre, post = make_processors(cfg.policy, raw_training, "absolute")
+            pre, post = processors(cfg.policy)
             result["witness"] = padding_and_reload_witness(
                 spec, checkpoint, training, root, created_models[0], pre, post
             )

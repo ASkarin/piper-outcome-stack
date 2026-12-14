@@ -249,12 +249,17 @@ class TelemetryDataset:
                 stream,
             )
 
-    def close(self):
+    def close(self, *, failure=None):
         try:
             if self._raw:
                 self.dataset.close()
         finally:
-            self.log.close()
+            try:
+                # The worker has joined. A saturated queue cannot swallow its own fault.
+                if failure is not None:
+                    self._write_event("failed", **failure)
+            finally:
+                self.log.close()
 
 
 def capture_features(cfg, robot, teleop_action_processor, observation_processor):
@@ -291,6 +296,22 @@ def capture_features(cfg, robot, teleop_action_processor, observation_processor)
     return features
 
 
+def _validate_recording_context(context, scene, split):
+    if (
+        not isinstance(context, dict)
+        or not context
+        or any(not isinstance(v, str) or not v.strip() for v in context.values())
+    ):
+        raise ValueError("recording_context requires non-empty text values")
+    if not {"start_condition", "success_description"} <= context.keys():
+        raise ValueError("recording_context requires start_condition and success_description")
+    if context.get("task_family") == "C":
+        if scene is None or context.get("scene_id") != scene.scene_id:
+            raise ValueError("C recording context differs from the actual scene")
+        if split not in ("train", "development"):
+            raise ValueError("C recording requires an explicit data split")
+
+
 def record_with_telemetry(cfg, *, teleop_action_processor):
     from lerobot.scripts import lerobot_record as official
     from lerobot.processor import make_default_processors
@@ -302,8 +323,34 @@ def record_with_telemetry(cfg, *, teleop_action_processor):
     tasks = getattr(cfg, "recording_tasks", None)
     position = getattr(cfg, "recording_position", None)
     task_goal = getattr(cfg, "recording_task_goal", None)
+    target_precision = getattr(cfg, "recording_target_precision", None)
     split = getattr(cfg, "recording_split", None)
     layout_description = getattr(cfg, "recording_layout_description", None)
+    context = getattr(cfg, "recording_context", None)
+    task_contexts = getattr(cfg, "recording_task_contexts", None)
+    scene = getattr(cfg.robot, "scene", None)
+    if context is not None:
+        _validate_recording_context(context, scene, split)
+    if task_contexts is not None:
+        if (
+            not tasks
+            or not task_contexts
+            or tasks.keys() != task_contexts.keys()
+            or context is not None
+            or position is not None
+        ):
+            raise ValueError(
+                "per-episode start choices require matching menu keys and no fixed start"
+            )
+        for key, choice in task_contexts.items():
+            _validate_recording_context(choice, scene, split)
+            if choice.get("start_id") != f"start-{key.zfill(2)}":
+                raise ValueError("menu number differs from recording start_id")
+    if target_precision is not None:
+        if target_precision not in ("normal", "fine"):
+            raise ValueError("recording_target_precision must be normal or fine")
+        if type(cfg.dataset.num_episodes) is not int or cfg.dataset.num_episodes <= 0:
+            raise ValueError("successful demonstration target must be a positive integer")
     if task_goal is not None and (type(task_goal) is not int or task_goal <= 0):
         raise ValueError("recording_task_goal must be a positive integer")
     if split is not None and split not in ("train", "development"):
@@ -311,8 +358,7 @@ def record_with_telemetry(cfg, *, teleop_action_processor):
     if tasks is not None:
         if (
             not tasks
-            or not position
-            or not isinstance(position, str)
+            or (task_contexts is None and (not isinstance(position, str) or not position))
             or any(
                 not isinstance(k, str)
                 or not k.isdecimal()
@@ -354,6 +400,9 @@ def record_with_telemetry(cfg, *, teleop_action_processor):
                 layout_description=layout_description,
                 intended_split=split,
                 task_goal=task_goal,
+                **({"target_precision": target_precision} if target_precision is not None else {}),
+                **({"context": context} if context else {}),
+                **({"task_contexts": task_contexts} if task_contexts else {}),
             ),
             scene=asdict(cfg.robot.scene) if cfg.robot.scene else None,
             timing=asdict(cfg.robot.capture_timing) if cfg.robot.capture_timing else None,
@@ -366,6 +415,7 @@ def record_with_telemetry(cfg, *, teleop_action_processor):
 
     capture_gc = CaptureGC()
     audit = None
+    failure = None
     success = False
     dataset_finalized = False
     interactive = False
@@ -378,7 +428,11 @@ def record_with_telemetry(cfg, *, teleop_action_processor):
         robot.configure_teleoperation(
             teleop_action_processor.steps[0].control, cfg.teleop.hold_settings()
         )
-        audit.emit("teleoperation_config", config=repr(cfg.teleop))
+        audit.emit(
+            "teleoperation_config",
+            config=repr(cfg.teleop),
+            initial_precision=teleop_action_processor.steps[0].control.precision,
+        )
         capture_gc.prepare()  # No hardware connection or motor control yet.
         capture_gc.start()
         teleop.connect()
@@ -424,22 +478,21 @@ def record_with_telemetry(cfg, *, teleop_action_processor):
             layout_description=layout_description,
             split=split,
             task_goal=task_goal,
+            context=context,
+            task_contexts=task_contexts,
+            target_precision=target_precision,
         )
         success = True
     except BaseException as exc:
         if interactive and robot.is_connected:
             robot.request_input_fault(exc)
         if audit is not None:
-            try:
-                audit.emit(
-                    "failed",
-                    error=f"{type(exc).__name__}: {exc}",
-                    observation=robot.last_observation_telemetry,
-                    action=robot.last_action_telemetry,
-                    stop_outcome=getattr(robot, "stop_outcome", None),
-                )
-            except Exception as log_error:
-                exc.add_note(f"Telemetry failure record could not be written: {log_error}")
+            failure = dict(
+                error=f"{type(exc).__name__}: {exc}",
+                observation=copy.deepcopy(robot.last_observation_telemetry),
+                action=copy.deepcopy(robot.last_action_telemetry),
+                stop_outcome=getattr(robot, "stop_outcome", None),
+            )
         raise
     finally:
         try:
@@ -481,7 +534,7 @@ def record_with_telemetry(cfg, *, teleop_action_processor):
             capture_gc.stop()
             try:
                 if audit is not None:
-                    audit.close()
+                    audit.close(failure=failure)
                 else:
                     dataset.close()
             finally:

@@ -1,8 +1,8 @@
 # AGENTS.md
 
-## Current project scope (2026-10-29)
+## Current project scope
 
-The user-authorized project deadline is 2026-12-31. Current core workstreams are ACT/SmolVLA real-robot learning and MuJoCo/sim2real; independent action-outcome prediction/failure-detection research was removed on 2026-10-28. Keep runtime protection, outcome labels and failure evidence. Planning amendments PR-20261028-02/03 supersede the dated scope below. Authorized delivery defaults to direct commits/pushes without creating PRs, following the user preference.
+The project runs through 2026-12-31. Its core workstreams are ACT/SmolVLA real-robot learning and MuJoCo/sim2real. Stage C uses tabletop Push-T. Use the recorded start and checkpoint when reporting a trial. Independent action-outcome prediction and failure-detection research was removed under PR-20261028-03. Keep runtime protection, operator outcome labels and failure evidence. Authorized interactive delivery defaults to direct commits and pushes, following the user preference. [Planning decisions](https://github.com/ASkarin/piper-outcome-stack-planning/blob/codex/stage2-closeout-20261017/docs/decisions/decision_log.md)
 
 ## PiPER transfer preference (2026-09-23)
 
@@ -49,13 +49,11 @@ The current GitHub workflow automatically runs on PR updates, including draft PR
 
 The user removed speculative hardware-acceptance startup gates. Do not require acceptance files/booleans, physical-estop identifiers, no-drop attestations or safety-file digest bindings. Do not recreate them as permits, aliases or another backend. Keep explicit read-only/motion intent, live firmware compatibility, fresh feedback, numerical joint/workspace/gripper limits, bounded actions, shoulder holding and B stop. Record actual descent/stop behavior honestly. The approved piper-query exception permits four fixed query operations, not arbitrary sudo or motion.
 
-## Approved planning scope, 2026-09-08
+## Simulation and run provenance
 
-Simulation/sim2real is a core workstream alongside real ACT learning and action-outcome prediction. The planning repository's `docs/roadmap/piper_sim2real_workstream.md` defines S0–S3 and the three ACT data-source comparisons. This approval is documentation-only: code, tests, runtime configs, dependency locks/installations, assets, experiments and hardware execution await explicit subsequent approval. The existing SDK/LeRobot control path stays unchanged. The user subsequently approved repairs and device code synchronization. This authorizes the existing-stack fixes and binding PR-20260908-01, but still does not authorize simulation implementation or hardware motion. Runtime `configs/project.json` now binds PR-20260909-01; PR-20260921-01 is the latest amendment.
+S0/S1 implementation, existing-stack repairs and tested source synchronization were explicitly approved. MuJoCo now runs in the independent `piper-simulation` repository. Follow the scope and budget of the applicable decision for S2/S3 experiments, dependency installation, shared-environment changes, releases and hardware work. Keep actual calibration, physical parameters and real-robot outcomes tied to evidence. [Simulation boundary](docs/operations/piper_simulation.md)
 
-## S0/S1 implementation approval
-
-The user explicitly approved the S0/S1 implementation plan: isolated MuJoCo environment, pinned PiPER model, geometry checks and archived motion replay. No hardware I/O, S2/S3 training, shared training-environment changes or formal release deployment is authorized. Table/camera and servo parameters remain simulation-only and unidentified.
+Use the protocol identified in each run's configuration. The implementation's base configuration binds PR-20260909-01. Later planning amendments apply to their stated scope. Preserve the identity of frozen runs. [Runtime configuration](configs/project.json)
 
 ## 2026-09-17 approved training development workflow
 

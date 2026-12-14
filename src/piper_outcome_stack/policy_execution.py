@@ -7,13 +7,38 @@ import torch
 from piper_policy import policy_execution as policy_contract
 
 
+def compare_reference_chunk(chunk, expected, sample):
+    chunk, expected = np.asarray(chunk), np.asarray(expected)
+    if (
+        chunk.shape != expected.shape
+        or chunk.ndim != 2
+        or chunk.shape[1] not in (3, 6, 7)
+        or not len(chunk)
+    ):
+        raise ValueError(f"reference chunk shape differs: sample={sample}")
+    delta = np.abs(chunk - expected)
+    joint = float(delta[:, : min(6, delta.shape[1])].max())
+    grip = float(delta[:, 6].max()) if delta.shape[1] == 7 else 0.0
+    if not (joint < 1e-4 and grip < 1e-5):
+        raise ValueError(f"reference mismatch: sample={sample}, joint={joint}, gripper={grip}")
+    return dict(joint_rad=joint, gripper_m=grip) if delta.shape[1] == 7 else dict(joint_rad=joint)
+
+
+def recorded_target_check(state, target, safety):
+    from lerobot_robot_outcome_piper.execution_constraints import check_execution_target
+
+    try:
+        check_execution_target(state, target, safety)
+    except ValueError as exc:
+        return dict(status="rejected", reason=str(exc))
+    return dict(status="passed")
+
+
 def verify_reference_inputs(predictor, path, safety, *, warmup=30):
     """Reproduce recorded reference chunks, check first targets, then warm up.
 
     Returns (images, states, rows); each row keeps the target check as a report entry.
     """
-    from lerobot_robot_outcome_piper.execution_constraints import check_execution_target
-
     with np.load(path) as data:
         images, states = data["images"], data["states"]
         expected = data["expected_absolute_chunks"]
@@ -25,16 +50,14 @@ def verify_reference_inputs(predictor, path, safety, *, warmup=30):
         if seeds is not None:
             torch.manual_seed(int(seeds[i]))
         chunk = predictor.predict(images[i], states[i])
-        delta = np.abs(chunk - expected[i])
-        joint, grip = float(delta[:, :6].max()), float(delta[:, 6].max())
-        if joint >= 1e-4 or grip >= 1e-5:
-            raise ValueError(f"reference mismatch: sample={i}, joint={joint}, gripper={grip}")
-        try:
-            check_execution_target(states[i], chunk[0], safety)
-            bounds = dict(status="passed")
-        except ValueError as exc:
-            bounds = dict(status="rejected", reason=str(exc))
-        rows.append(dict(sample=i, joint_rad=joint, gripper_m=grip, recorded_target_check=bounds))
+        error = compare_reference_chunk(chunk, expected[i], i)
+        rows.append(
+            dict(
+                sample=i,
+                **error,
+                recorded_target_check=recorded_target_check(states[i], chunk[0], safety),
+            )
+        )
     for i in range(warmup):
         predictor.predict(images[i % len(states)], states[i % len(states)])
     return images, states, rows
@@ -91,6 +114,8 @@ def predict_candidate(
     control=None,
     epoch=None,
     gripper_reference_settings=None,
+    fixed_gripper_m=None,
+    fixed_wrist_rad=None,
 ):
     """One observation → absolute chunk → optional TE → checked target; sends nothing."""
     from lerobot_robot_outcome_piper.safety import ACTION_KEYS
@@ -99,9 +124,15 @@ def predict_candidate(
     started = clock()
     check_policy_observation(telemetry, timing, started)
     state = [float(observation[k]) for k in ACTION_KEYS]
+    if fixed_wrist_rad is not None:
+        if fixed_gripper_m is None or len(fixed_wrist_rad) != 3:
+            raise ValueError("fixed_wrist_rad requires three wrist angles and fixed_gripper_m")
+        policy_state = state[:3]
+    else:
+        policy_state = state if fixed_gripper_m is None else state[:6]
     chunk, chunk_index, inferred = predictor.execution_chunk(
         observation[policy_contract.POLICY_CAMERA],
-        state,
+        policy_state,
         telemetry["sequence"],
         observed_monotonic_s=telemetry["observed_monotonic_s"],
     )
@@ -120,6 +151,20 @@ def predict_candidate(
         if inferred:
             recorded_prediction["absolute_action_chunk_rad_m"] = chunk.tolist()
     try:
+        if target.shape != (len(policy_state),):
+            raise ValueError("selected action and policy state dimensions differ")
+        if fixed_gripper_m is not None and gripper_reference_settings is not None:
+            raise ValueError("fixed-opening policy cannot plan gripper movement")
+        if fixed_wrist_rad is not None:
+            check_target = np.concatenate(
+                [
+                    np.asarray(target, dtype=np.float64),
+                    np.asarray(fixed_wrist_rad, dtype=np.float64),
+                ]
+            )
+            recorded_prediction["expanded_arm_target_rad"] = check_target.tolist()
+        else:
+            check_target = target
         if gripper_reference_settings is not None:
             recorded_prediction["policy_goal_rad_m"] = target.tolist()
             if control is None or epoch is None:
@@ -141,16 +186,17 @@ def predict_candidate(
             )
             target = np.asarray(target, dtype=np.float64).copy()
             target[6] = gripper_plan["target_m"]
+            check_target = target
             recorded_prediction.update(
                 gripper_plan=gripper_plan,
                 selected_target_rad_m=target.tolist(),
             )
         if control is None:
-            check_execution_target(state, target, safety)
+            check_execution_target(state, check_target, safety)
         else:
             check_execution_target(
                 state,
-                target,
+                check_target,
                 safety,
                 last_gripper_target=control.gripper_target,
             )
@@ -173,7 +219,10 @@ def predict_candidate(
             "inference_performed": inferred,
         }
         raise
-    return dict(zip(ACTION_KEYS, map(float, target))), {
+    command = dict(zip(ACTION_KEYS[: len(check_target)], map(float, check_target), strict=True))
+    if fixed_gripper_m is not None:
+        command["gripper.pos"] = fixed_gripper_m
+    return command, {
         **recorded_prediction,
         "observation_sequence": telemetry["sequence"],
         "anchor": predictor.generation_state,

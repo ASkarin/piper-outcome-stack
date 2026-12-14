@@ -425,8 +425,9 @@ def test_centered_gripper_updates_hold_reference_without_faking_joint_writes(tmp
 
 
 @pytest.mark.parametrize("redo", [False, True])
+@pytest.mark.parametrize("c_start", [None, "03", "menu"])
 def test_interactive_scene_record_finalize_reload_and_scene_resume_rejection(
-    tmp_path, monkeypatch, redo
+    tmp_path, monkeypatch, redo, c_start
 ):
     from lerobot_robot_outcome_piper.teleop_control import TeleopControl
     from lerobot_robot_outcome_piper.scene import SceneContext
@@ -438,6 +439,8 @@ def test_interactive_scene_record_finalize_reload_and_scene_resume_rejection(
     robot, teleop, _, _ = devices(monkeypatch)
     # Preparation/resume may already have advanced the synthetic clock past 1 s.
     robot._observation_count = 25
+    outcome_label = "success" if c_start and not redo else "failure"
+    choices = ["1", "2", "3"] if c_start == "menu" else ["3" if c_start else "start p1"]
     scene = SceneContext(
         "synthetic-new-table",
         "synthetic fixed base",
@@ -445,7 +448,16 @@ def test_interactive_scene_record_finalize_reload_and_scene_resume_rejection(
         "synthetic four positions",
     )
     robot.config.scene = scene
-    c = TeleopControl()
+    fine_batch = c_start and not redo
+    c = TeleopControl(initial_precision="fine" if fine_batch else "normal")
+    send = robot.send_action
+
+    def send_with_precision(action):
+        result = send(action)
+        robot.last_action_telemetry["precision"] = c.precision
+        return result
+
+    monkeypatch.setattr(robot, "send_action", send_with_precision)
     c.gripper_target = 0.03  # Synthetic successful gripper command.
     robot.prepare_recording_gripper = lambda epoch: {"initialized": False}
 
@@ -503,13 +515,17 @@ def test_interactive_scene_record_finalize_reload_and_scene_resume_rejection(
             self.sent = set()
             self.count = 0
             self.redid = False
+            self.episode = 0
 
         def poll(self):
             self.count += 1
             assert self.count < 500, "interactive phase stalled"
             phase = c.recording_phase
+            if phase == "preparing" and "save" in self.sent:
+                self.episode += 1
+                self.sent.clear()
             if phase == "preparing" and "start" not in self.sent:
-                return "start p1"  # Retry explicitly if the first request preceded preparation.
+                return choices[self.episode]
             if phase == "recording":
                 self.sent.add("start")
                 return "end"
@@ -519,7 +535,9 @@ def test_interactive_scene_record_finalize_reload_and_scene_resume_rejection(
                 return "redo"
             if phase == "review" and "save" not in self.sent:
                 self.sent.add("save")
-                return "save failure missed grasp"
+                if c_start:
+                    return "1 直接收尾" if outcome_label == "success" else "2 外推未完成"
+                return "save " + outcome_label
             return None
 
     monkeypatch.setattr(record_control, "TerminalCommands", Commands)
@@ -527,30 +545,90 @@ def test_interactive_scene_record_finalize_reload_and_scene_resume_rejection(
     cfg.robot.scene = scene
     cfg.robot.capture_timing = None
     cfg.raw_root = str(tmp_path / "raw")
+    cfg.dataset.num_episodes = len(choices)
     cfg.teleop = xbox_config(control_hz=30)
+    if c_start:
+        from piper_outcome_stack.task_c import configure_recording, select_task
+
+        start, goal = tmp_path / "start-03.png", tmp_path / "goal.png"
+        for key in ("01", "02", "03"):
+            (tmp_path / f"start-{key}.png").touch()
+        goal.touch()
+        source_config = {
+            "robot": {"scene": {"scene_id": scene.scene_id}},
+            "dataset": {"fps": 50},
+            "task_c": {
+                "start_reference": str(start),
+                "goal_reference": str(goal),
+                "position_id": "start-03",
+                "duration_s": 0.001,
+            },
+        }
+        selected = select_task(source_config)
+        if c_start == "menu":
+            menu = configure_recording(source_config, "development")
+            cfg.recording_task_contexts = menu["recording_task_contexts"]
+            cfg.recording_tasks = menu["recording_tasks"]
+            cfg.recording_context = cfg.recording_position = None
+        else:
+            cfg.recording_context = selected["context"]
+            cfg.recording_tasks = {"3": selected["task"]}
+            cfg.recording_position = selected["position"]
+        cfg.recording_split = "development"
+        if fine_batch:
+            cfg.recording_target_precision = "fine"
+        cfg.dataset.fps = 50
+        cfg.teleop = xbox_config(control_hz=50)
     raw = record_with_telemetry(cfg, teleop_action_processor=pipeline)
     from lerobot_robot_outcome_piper.xbox_raw import convert
 
     convert(raw.root, cfg.dataset.root, cfg.dataset.repo_id)
     ds = LeRobotDataset(cfg.dataset.repo_id, root=cfg.dataset.root)
     loaded = ds
-    assert verify_telemetry(ds.root, loaded) == {"episodes": 1, "frames": 1}
+    assert verify_telemetry(ds.root, loaded) == {"episodes": len(choices), "frames": len(choices)}
     assert {"preparing", "recording", "review", "saving", "finalizing"} <= set(seen_phases)
     log = next((ds.root / "telemetry").glob("*/events.jsonl"))
     events = [json.loads(line) for line in log.read_text().splitlines()]
     assert [e["scene_id"] for e in events if e["event"] == "frame_pending"] == [scene.scene_id] * (
-        2 if redo else 1
+        len(choices) + int(redo)
     )
     outcome = next(e for e in events if e["event"] == "episode_outcome")
-    assert outcome["task_outcome"] == "failure" and outcome["data_valid"] is True
+    assert outcome["task_outcome"] == outcome_label and outcome["data_valid"] is True
+    if c_start:
+        saved = [e for e in events if e["event"] == "episode_outcome"]
+        assert [e["position_id"] for e in saved] == [f"start-0{k}" for k in choices]
+        assert outcome["note"] == ("直接收尾" if outcome_label == "success" else "外推未完成")
+        for event in ("episode_started", "episode_save_requested", "episode_outcome"):
+            matching = [e for e in events if e["event"] == event]
+            assert matching
+            for e in matching:
+                assert e["task_context"]["start_id"] == e["position_id"] == f"start-0{e['task_id']}"
+                assert Path(e["task_context"]["start_reference"]).stem == e["position_id"]
+        assert loaded[0]["task"] == selected["task"]
+        raw_spec = json.loads((raw.root / "raw.json").read_text())
+        if c_start == "menu":
+            assert (
+                raw_spec["capture_context"]["recording"]["task_contexts"]
+                == cfg.recording_task_contexts
+            )
+        else:
+            assert raw_spec["capture_context"]["recording"]["context"] == selected["context"]
+        assert not list(raw.root.glob("telemetry/*/raw_depth/*/*.npz"))
+        assert not loaded.meta.depth_keys
+        assert {"observation.images.d435", "observation.state", "action"} <= set(loaded.features)
+    else:
+        raw_spec = json.loads((raw.root / "raw.json").read_text())
+        assert "context" not in raw_spec["capture_context"]["recording"]
     summary = json.loads(log.with_name("timing-summary.json").read_text())
-    assert summary["all_samples"]["samples"] == 1
-    replayed = smoke._replay(loaded, loaded.root)
+    assert summary["all_samples"]["samples"] == len(choices)
+    episode_zero = LeRobotDataset(loaded.repo_id, root=loaded.root, episodes=[0])
+    replayed = smoke._replay(episode_zero, loaded.root)
     np.testing.assert_array_equal(list(replayed.actions[0].values()), loaded[0]["action"])
     cfg.resume = True
     cfg.dataset.repo_id = ds.repo_id
     cfg.robot.scene = SceneContext("another-scene", "base", "view", "area")
-    with pytest.raises(ValueError, match="resume schema or scene differs"):
+    error = "C recording context" if c_start else "resume schema or scene differs"
+    with pytest.raises(ValueError, match=error):
         record_with_telemetry(cfg, teleop_action_processor=pipeline)
 
     cfg.robot.scene = scene
@@ -559,7 +637,43 @@ def test_interactive_scene_record_finalize_reload_and_scene_resume_rejection(
     next_output = tmp_path / "converted-resume"
     convert(resumed.root, next_output, cfg.dataset.repo_id)
     reloaded = LeRobotDataset(cfg.dataset.repo_id, root=next_output)
-    assert verify_telemetry(next_output, reloaded) == {"episodes": 2, "frames": 2}
+    assert verify_telemetry(next_output, reloaded) == {
+        "episodes": 2 * len(choices),
+        "frames": 2 * len(choices),
+    }
+    if c_start:
+        from piper_outcome_stack.task_c import capture_manifest
+        from piper_outcome_stack.retained_dataset import RetainedDataset
+
+        session = tmp_path / "operator-session"
+        session.mkdir()
+        (session / "config.json").write_text(
+            json.dumps(
+                {
+                    "dataset": {"root": str(next_output), "repo_id": cfg.dataset.repo_id},
+                    "recording_split": "development",
+                    "recording_position": cfg.recording_position,
+                    "recording_context": cfg.recording_context,
+                    "recording_task_contexts": getattr(cfg, "recording_task_contexts", None),
+                    **({"recording_target_precision": "fine"} if fine_batch else {}),
+                }
+            )
+        )
+        manifest = capture_manifest([session])
+        source = manifest["sources"]["development"][0]
+        assert source["start_ids"] == [f"start-0{k}" for k in choices]
+        if len(choices) == 1:
+            assert source["start_id"] == selected["position"]
+        else:
+            assert "start_id" not in source
+        assert len(source["segments"]) == (2 * len(choices) if outcome_label == "success" else 0)
+        assert len(source["excluded"]) == (0 if outcome_label == "success" else 2 * len(choices))
+        if source["segments"]:
+            view = RetainedDataset([source])
+            assert view[0]["task"] == selected["task"]
+            assert [r["task_context"]["start_id"] for r in view.lineage] == [
+                f"start-0{k}" for k in choices
+            ] * 2
 
 
 def test_motion_record_gc_is_deferred_until_device_cleanup(tmp_path, monkeypatch):

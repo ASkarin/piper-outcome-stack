@@ -2,6 +2,8 @@
 
 Default 2026-09-20: use piper record, 50 Hz control/Dataset and 640×480 RGBD60. Current target-to-feedback joint limit is 10 degrees; SDK speed setting is 50%. Gripper reference is capped at 120 mm/s with 8 mm lead, within 0–120 mm command range and 15 mm execution step. Physical 120 mm travel is not yet calibrated. Exact operator commands: [shortcuts](../../infra/local-controller/operator/README.md).
 
+The Xbox layout for standalone teleoperation and A/B/C recording uses X for translation strategy and Menu (≡) for normal/fine gain. Release LB, center sticks and triggers and wait for confirmed hold before clicking either button. On the measured controller X is SDL button 2 and Menu is button 7. New manual sessions on this GUID use that measured pair across task profiles. For another controller, use `xbox-input --precision-buttons --index <device> --output <new-dir>` to measure both.
+
 Default translation controls the grasp center (flange +Z 105 mm). It first holds
 J4-J6 and solves J1-J3; if necessary a position-only solve allows wrist motion
 with a 100:1 change penalty. No orientation constraint is imposed in this mode.
@@ -13,7 +15,7 @@ using fixed base axes. The 135 mm fingertip model remains a workspace check.
 X requires released LB, neutral sticks/triggers and confirmed hold. Startup-held
 X must be released first. Conflicting X/RB/A/Y requests are rejected; B preempts.
 Mode changes invalidate pending motion without dispatching a new hold command.
-The measured `translation_switch_button` is mandatory and distinct from other buttons.
+The measured translation and gain button indices are distinct from each other and the other controls.
 Measure with `xbox-input --translation-only --index <device> --seconds 6 --output <new-dir>`;
 this is input-only, without Robot, CAN or camera I/O. Do not guess the X index.
 
@@ -38,6 +40,8 @@ After normal exit, run the printed command separately:
 ```bash
 piper-outcome-stack xbox-convert --raw-root "<raw>" --output "<new-dataset>" --repo-id local/"<name>"
 ```
+
+For an ended failed capture, add `--sealed-only` to recover its contiguous, sealed episodes into a new Dataset. This path matches save evidence and frame counts, audits the original payloads against the retained telemetry, and records the source in `sealed-recovery.json`. It leaves the failed capture intact.
 
 Conversion preserves originals and uses official Dataset save/finalize/reload,
 lossless compression and source audit. Xbox N frames produce N actual-command
