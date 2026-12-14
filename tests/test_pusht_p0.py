@@ -617,3 +617,39 @@ def test_pusht_clean_tail_weights_session_group_boosting():
             boost_sessions=["missing"],
             boost_cell_fraction=0.35,
         )
+
+
+def test_predict_chunk_passes_anchor_state_for_7d_relative_zero_bound():
+    from types import SimpleNamespace
+
+    import torch
+
+    from piper_policy.smolvla import SmolVLAChunkPredictor
+
+    predictor = object.__new__(SmolVLAChunkPredictor)
+    predictor.task = "push T"
+    predictor.noise_scale = 0.0
+    predictor.model = SimpleNamespace(
+        config=SimpleNamespace(
+            device="cpu",
+            use_amp=False,
+            max_action_dim=7,
+            action_feature=SimpleNamespace(shape=(7,)),
+            rtc_config=None,
+        )
+    )
+    predictor.preprocessor = lambda batch: batch
+    predictor.postprocessor = lambda x: x
+    predictor._predict_with_action_padding = lambda batch, noise, **kw: torch.zeros((1, 50, 7))
+    captured = {}
+
+    def fake_encode(execution, *, anchor_state=None):
+        captured["anchor_state"] = anchor_state
+        return np.zeros((50, 7), dtype=np.float32)
+
+    predictor.encode_execution_actions = fake_encode
+    state = np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.01], dtype=np.float32)
+    image = np.zeros((480, 640, 3), dtype=np.uint8)
+    predictor.predict_chunk(image, state, gripper_lower_bound="zero")
+    assert captured["anchor_state"] is not None
+    assert np.allclose(captured["anchor_state"], state)

@@ -46,6 +46,10 @@ def label(trial, outcome, position=None, note=None, interventions=None):
     )
     if context:
         value.update(task_context=context, task=report["task"], interventions=interventions or [])
+    if report.get("checkpoint") is not None:
+        value["checkpoint"] = report["checkpoint"]
+    if report.get("policy_variant") is not None:
+        value["policy_variant"] = report["policy_variant"]
     with label_path(trial).open("x") as stream:
         json.dump(value, stream, indent=2, ensure_ascii=False)
         stream.write("\n")
@@ -134,6 +138,13 @@ def summarize(paths):
                     context.get("start_id") or context.get("object_id", "-"),
                 ]
             )
+            checkpoint = value.get("checkpoint")
+            if checkpoint is None and value.get("trial"):
+                trial_path = Path(path).with_name(value["trial"])
+                if trial_path.exists():
+                    checkpoint = json.loads(trial_path.read_text()).get("checkpoint")
+            if checkpoint:
+                key = f"{key}@{checkpoint}"
         cell = cells.setdefault(key, dict(success=0, failure=0, invalid=0))
         cell[value["task_outcome"]] += 1
         if context and context.get("task_family") == "C":

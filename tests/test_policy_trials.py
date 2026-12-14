@@ -41,3 +41,32 @@ def test_wilson_bounds():
     assert wilson(0, 0) is None
     assert wilson(10, 10)[1] == pytest.approx(1.0)
     assert wilson(0, 10)[0] == pytest.approx(0.0)
+
+
+def test_task_c_summary_preserves_and_separates_checkpoints(tmp_path):
+    context = dict(task_family="C", scene_id="scene-c", skill_id="push-t", start_id="start-01")
+    for name, ckpt, variant, outcome in [
+        ("t1", "/models/smolvla/4k", "smolvla", "success"),
+        ("t2", "/models/act/4k", "act", "failure"),
+    ]:
+        path = tmp_path / f"{name}.json"
+        path.write_text(
+            json.dumps(
+                dict(
+                    task="push T",
+                    task_context=context,
+                    mode="run",
+                    position="start-01",
+                    status="segment_ended_held",
+                    hold_confirmed=True,
+                    checkpoint=ckpt,
+                    policy_variant=variant,
+                )
+            )
+        )
+        saved = label(path, outcome)
+        assert saved["checkpoint"] == ckpt
+        assert saved["policy_variant"] == variant
+    rows = summarize(sorted(tmp_path.glob("*.outcome.json")))
+    assert rows["scene-c/push-t/start-01@/models/smolvla/4k"]["success_rate"] == 1.0
+    assert rows["scene-c/push-t/start-01@/models/act/4k"]["success_rate"] == 0.0

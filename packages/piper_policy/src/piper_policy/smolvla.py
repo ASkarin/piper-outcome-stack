@@ -354,7 +354,7 @@ class SmolVLAChunkPredictor:
 
         execution = project_gripper(result, gripper_lower_bound)
         committed = (
-            self.encode_execution_actions(execution)
+            self.encode_execution_actions(execution, anchor_state=state)
             if self.action_dim == 7 and gripper_lower_bound == "zero"
             else model_actions.copy()
         )
